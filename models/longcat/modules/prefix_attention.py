@@ -29,13 +29,30 @@ def prefix_attention(attn, x, shape, num_cond_latents=0, *, avatar=False, layer_
     offset = prefix_tokens if cached else 0
     prefix, prefix_output = None, None
     if not cached and prefix_tokens:
-        clean = x[:, :prefix_tokens].contiguous()
+        # The prefix is built in the projection's own activation dtype: the
+        # transformer carries FP32 latents while the q/k/v rows are BF16 or FP16
+        # (and quantized), and the row projections require the input dtype to
+        # match the weight format. Without the cast, prepare_linear_input finds
+        # no provider and fails on a reference/continuation prefix.
+        clean = x[:, :prefix_tokens].to(attn.q.weight.dtype).contiguous()
         clean_list = [clean]
         clean = None
-        prepared = offload.prepare_linear_input(clean_list, (attn.q, attn.k, attn.v))
-        projections = [offload.linear_rows(layer, prepared, 0, dim).view(batch, prefix_tokens, attn.num_heads, attn.head_dim)
-                       for layer in (attn.q, attn.k, attn.v)]
-        prepared = None
+        # A quantized q/k/v layout can lack a row projection (the card's INT8
+        # backend may not expose one for this format). In that case project the
+        # clean prefix through the layers themselves, exactly as the ordinary
+        # qkv attention path does; prepare_linear_input would otherwise raise
+        # before the fallback is reached.
+        if offload.linear_rows_supported((attn.q, attn.k, attn.v), clean_list[0]):
+            prepared = offload.prepare_linear_input(clean_list, (attn.q, attn.k, attn.v))
+            projections = [offload.linear_rows(layer, prepared, 0, dim).view(batch, prefix_tokens, attn.num_heads, attn.head_dim)
+                           for layer in (attn.q, attn.k, attn.v)]
+            prepared = None
+        else:
+            clean = clean_list[0]
+            projections = [layer(clean).view(batch, prefix_tokens, attn.num_heads, attn.head_dim)
+                           for layer in (attn.q, attn.k, attn.v)]
+            clean_list.clear()
+        clean = None
         q, k, v = projections
         projections.clear()
         ops.interleaved_norm_rope_(q, k, rope[:, :prefix_tokens], attn.q_norm, attn.k_norm)
