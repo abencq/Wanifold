@@ -112,8 +112,13 @@ def _prefix_to_frames_space(entry, prefix, frames_space, transform="logc3", devi
 
 
 _LTX2_BASE_TYPES = ("ltx2_19B", "ltx2_22B", "ltx2_25_22B", "ltx2_22B_edit_anything", "ltx2_22B_msr", "joyai_echo")
-_H3_BASE_TYPES = ("minimax_h3_fl2va", "minimax_h3_fl2va_pruned", "minimax_h3_ref2va",
+_H3_BASE_TYPES = ("minimax_h3_fl2va", "minimax_h3_fl2va_pruned", "minimax_h3_control",
+                  "minimax_h3_control_pruned", "minimax_h3_ref2va",
                   "minimax_h3_ref2va_pruned", "minimax_h3_tts_ref2va_pruned", "viggle_animate")
+# The H3 classes whose model-side branch/reference path carries reference images.
+_H3_REFERENCE_BRANCH_TYPES = ("minimax_h3_ref2va", "minimax_h3_ref2va_pruned")
+# LongCat Avatar's branch path uses the identity reference image as a separate ref latent.
+_LONGCAT_AVATAR_BRANCH_TYPES = ("longcat_avatar", "longcat_avatar_v1_5")
 # The Wan family's base types (the models.wan handlers' supported types):
 # the Wan 2.1 VAE's 8x 16-channel 4/1 layout for every type except the 5B
 # class (ti2v_2_2, lucy_edit, kiwi_edit), which loads the Wan 2.2 VAE
@@ -345,12 +350,19 @@ DETECTED_LATENT_FILE_LABEL = "Detected latent file (matched to the selected vide
 # and how the two head modes keep the pre-cut section (the full support table
 # is in docs/SETTINGS.md).
 BRANCH_LATENT_TOOLTIP = ("Branch from a saved latent file (written by the 'Save Latents' option). "
-                         "LTX2 / Wan / Ovi / LongCat / MiniMax H3 / Magi Human. The default pixel_rule "
-                         "decodes the kept run and re-denoises the handoff overlap; on Ovi, Magi Human "
-                         "and the Wan text-to-video classes that overlap is re-encoded as the frozen head. "
-                         "full_freeze keeps the kept latents verbatim where the family supports that prefix. "
-                         "See docs/SETTINGS.md. The frame count is the new segment added after the kept part; "
-                         "the job log prints the planned total before generation.")
+                         "LTX2 / Wan / Ovi / LongCat / MiniMax H3 / Magi Human. Choose the branch head mode "
+                         "in the generation form; the choices are filtered to this model and a single available "
+                         "mode is locked. 'Rebuild overlap' keeps motion continuous but the handoff is not "
+                         "bit-identical (decoded guide, re-denoised overlap or re-encoded head depending on "
+                         "the family). 'Keep pre-cut latents exact' copies them verbatim only where the "
+                         "family has a full-freeze path. The carried-prefix LTX2 classes (19B/22B/2.5) are "
+                         "rebuild-only (decoded guide). MiniMax H3 and LongCat Avatar offer both modes and "
+                         "default to rebuild overlap: H3 re-encodes the kept tail as the branch head, "
+                         "LongCat Avatar decodes the kept run as the guide. H3 job modes that block the "
+                         "prefix rebuild the pre-cut part. Families without a carried prefix rebuild the "
+                         "pre-cut part. See docs/SETTINGS.md. The frame count is "
+                         "the new segment added after the kept part; the job log prints the planned total "
+                         "before generation.")
 
 
 def _branch_family_mismatch_error(ctx, entry, model_type, base_model_type):
@@ -542,13 +554,74 @@ def resolve_latent_branch(ctx, image_prompt_type, video_source, state, model_typ
     return info, ""
 
 
+def branch_conditioning_support(base_model_type, model_def):
+    """Which conditioning paths a *From latent* branch can carry.
+
+    LTX2 carries Control Video, its paired mask and reference images on the
+    new segment; these force the full freeze because their conditioning grids
+    start after the frozen guide. MiniMax H3 Ref2VA carries reference images
+    through the pipeline's reference rows without forcing the freeze. LongCat
+    Avatar carries its one identity reference image through the separate
+    ref-latent path without forcing the freeze. H3 control video, masks and
+    audio refinement, and conditioning on other families, remain refused.
+    """
+    base_model_type = str(base_model_type or "")
+    model_def = model_def or {}
+    if _is_ltx2_family(base_model_type, model_def) and base_model_type in _BRANCH_PREFIX_LAYOUTS:
+        return {
+            "reference_images": True,
+            "control_video": True,
+            "mask": True,
+            "requires_full_freeze": True,
+            "conditioning_start_frame": True,
+        }
+    if (_is_h3_family(base_model_type, model_def)
+            and base_model_type in _H3_REFERENCE_BRANCH_TYPES
+            and bool(model_def.get("reference_image_enabled", False))):
+        return {
+            "reference_images": True,
+            "control_video": False,
+            "mask": False,
+            "requires_full_freeze": False,
+            "conditioning_start_frame": False,
+        }
+    if (base_model_type in _LONGCAT_AVATAR_BRANCH_TYPES
+            and bool(model_def.get("reference_image_enabled", True))):
+        return {
+            "reference_images": True,
+            "control_video": False,
+            "mask": False,
+            "requires_full_freeze": False,
+            "conditioning_start_frame": False,
+        }
+    return {
+        "reference_images": False,
+        "control_video": False,
+        "mask": False,
+        "requires_full_freeze": False,
+        "conditioning_start_frame": False,
+    }
+
+
+def branch_conditioning_requires_full_freeze(base_model_type, model_def, inputs):
+    """Whether the branch's carried conditioning requires the full freeze.
+
+    Only the LTX2 conditioning path does: its Control Video / reference / mask
+    grids are laid out after the frozen guide. The H3 Ref2VA and LongCat Avatar
+    reference paths condition the new segment through their model-side rows and
+    keep the selected head mode (pixel_rule by default).
+    """
+    if not branch_conditioning_requested(inputs):
+        return False
+    return bool(branch_conditioning_support(base_model_type, model_def).get("requires_full_freeze"))
+
+
 def branch_conditioning_requested(inputs):
     """Whether a branch job carries a conditioning input on its new segment.
 
-    Start images and control masks alone are not counted here: the gate
-    refuses a Start Image outright, and a mask needs the Control Video it
-    masks. Reference images, Control Video files and the paired mask are the
-    conditioning carried by the LTX2 branch implementation.
+    Start images are refused outright; a mask is counted only when paired with
+    the Control Video it masks. Reference images, Control Video files and the
+    paired mask are the conditioning inputs that the branch gate inspects.
     """
     return bool(
         inputs.get("image_refs")
@@ -564,14 +637,17 @@ def _branch_conditioning_conflict(ctx, model_type, inputs, branch_info=None):
 
     A branch keeps the source run's frames as its head, so a Start Image
     cannot be a new condition: frame 0 is the kept run's own start image or
-    decoded frame. LTX2 can carry reference images and Control Video into the
+    decoded frame. LTX2 carries reference images and Control Video into the
     *new* segment only: the model-side branch guide stays the kept pixels, the
     control/reference entries start at the first new frame (the branch head's
     ``guide_frames``), and the head is the full freeze rather than the pixel
-    rule's re-denoised bridge. The families that rebuild a per-window guide
-    (MSR, EditAnything, JoyAI) remain refused until their branch path is
-    implemented; non-LTX2 families are refused because their frozen-head
-    conditioning path is not wired.
+    rule's re-denoised bridge. H3 Ref2VA carries reference images through its
+    model-side reference rows, and LongCat Avatar carries its one identity
+    reference image through the separate ref-latent path; neither forces the
+    full freeze. H3 control video, masks and audio refinement, and conditioning
+    on families without a wired model-side path, remain refused. The families
+    that rebuild a per-window guide (MSR, EditAnything, JoyAI) are refused until
+    their branch path is implemented.
 
     Returns a user-facing refusal string, or "" when the conditioning is
     supported (a branch of an i2v source carries its start image as sidecar
@@ -603,26 +679,56 @@ def _branch_conditioning_conflict(ctx, model_type, inputs, branch_info=None):
 
     if not branch_conditioning_requested(inputs):
         return ""
-    if not _is_ltx2_family(base_model_type, model_def) or base_model_type not in _BRANCH_PREFIX_LAYOUTS:
-        return ("From latent: reference images and a Control Video are carried only by an LTX2 branch that "
-                "supports the frozen kept-latent prefix; this model's branch path does not condition the new segment. "
-                "Run the job without the latent file, or remove that conditioning.")
-
+    support = branch_conditioning_support(base_model_type, model_def)
     video_prompt_type = str(inputs.get("video_prompt_type") or "")
     audio_prompt_type = str(inputs.get("audio_prompt_type") or "")
     controls = bool(inputs.get("video_guide") or inputs.get("video_guide2") or inputs.get("video_guide3"))
     refs = bool(inputs.get("image_refs"))
     masks = bool(inputs.get("video_mask") or inputs.get("image_mask") or inputs.get("image_guide"))
-    if masks and not controls:
-        conflicts.append("a Video Mask needs the Control Video it masks on a branch")
-    if controls and refs:
+
+    if controls and not support["control_video"]:
+        if _is_h3_family(base_model_type, model_def):
+            conflicts.append("a Control Video is not carried by a MiniMax H3 branch yet; only the Ref2VA reference-image path conditions its new segment")
+        elif base_model_type in _LONGCAT_AVATAR_BRANCH_TYPES:
+            conflicts.append("LongCat Avatar's branch conditioning carries only its identity reference image; Control Video and masks are not carried yet")
+        else:
+            conflicts.append("a Control Video is not carried by this model's branch path; it does not condition the new segment")
+
+    if masks and not support["mask"]:
+        if _is_h3_family(base_model_type, model_def):
+            conflicts.append("a Video Mask / image mask is not carried by a MiniMax H3 branch yet; only the Ref2VA reference-image path conditions its new segment")
+        elif base_model_type in _LONGCAT_AVATAR_BRANCH_TYPES:
+            conflicts.append("a mask is not carried by a LongCat Avatar branch; only its identity reference image is carried")
+        else:
+            conflicts.append("a Video Mask / image mask is not carried by this model's branch path; it does not condition the new segment")
+
+    if refs and not support["reference_images"]:
+        if _is_h3_family(base_model_type, model_def):
+            conflicts.append("MiniMax H3 reference-image conditioning requires a Ref2VA branch; the FL2VA/control variants' branch path does not condition the new segment with reference images")
+        elif base_model_type in _LONGCAT_AVATAR_BRANCH_TYPES:
+            conflicts.append("LongCat Avatar's branch reference path carries only its identity reference image through the separate ref latent; this model's branch path does not condition the new segment with reference images")
+        else:
+            conflicts.append("reference images are carried only by an LTX2 branch that supports the frozen kept-latent prefix; this model's branch path does not condition the new segment")
+
+    if controls and refs and support["control_video"] and support["reference_images"]:
         conflicts.append("a Control Video and reference images cannot both condition the branch's new segment; use one conditioning path")
+    if masks and support["mask"] and not controls:
+        conflicts.append("a Video Mask needs the Control Video it masks on a branch")
     if "T" in video_prompt_type and (controls or refs):
         conflicts.append("the 'Aligned to the beginning of the Source Video' mode cannot be used on a branch: the branch starts at the cut, so conditioning must be aligned to the first new frame")
-    if controls and inputs.get("video_guide_outpainting") not in (None, "", "#"):
+    if controls and support["control_video"] and inputs.get("video_guide_outpainting") not in (None, "", "#"):
         conflicts.append("spatial outpainting on a branch would merge the Control Video with the kept guide; it is not carried by the branch")
-    if controls and "2" in audio_prompt_type:
+    if controls and support["control_video"] and "2" in audio_prompt_type:
         conflicts.append("audio-from-control-video rebuilds a frozen control video and is not carried by a branch yet")
+
+    if refs and base_model_type in _LONGCAT_AVATAR_BRANCH_TYPES:
+        if len(inputs.get("image_refs") or []) > 1:
+            conflicts.append("LongCat Avatar carries one identity reference image on a branch; extra reference images are not supported")
+
+    if _is_h3_family(base_model_type, model_def):
+        audio_refinement = str((inputs.get("custom_settings") or {}).get("audio_refinement", "none") or "none").strip().lower()
+        if audio_refinement not in ("", "none"):
+            conflicts.append("audio refinement is not carried by a MiniMax H3 branch yet; remove it or run the job without the latent file")
     if refs:
         positions = str(inputs.get("frames_positions") or "").strip()
         if positions and branch_info:
@@ -664,10 +770,17 @@ def validate_latent_branch_task(ctx, state, model_type, inputs):
         return ""
     if int(inputs.get("image_mode", 0) or 0) > 0 or len(filter_letters(str(inputs.get("image_prompt_type") or ""), "VL")) == 0:
         return ""
-    if not _is_all_latent_family(ctx, ctx.get_base_model_type(model_type), ctx.get_model_def(model_type)):
+    base_model_type = ctx.get_base_model_type(model_type)
+    model_def = ctx.get_model_def(model_type)
+    if not _is_all_latent_family(ctx, base_model_type, model_def):
         # The family does not write latent files: the mode is dormant
         # (treated as off), never a refusal.
         return ""
+    _mode, mode_error = validate_branch_head_mode(base_model_type, model_def, inputs.get("branch_head_mode"))
+    if mode_error:
+        # An explicit, unsupported mode is refused here and again at job start;
+        # it is never converted silently to another head shape.
+        return f"From latent: {mode_error}"
     image_prompt_type = str(inputs.get("image_prompt_type") or "")
     _info, error = resolve_latent_branch(ctx, image_prompt_type, inputs.get("video_source"), state, model_type, keep_frames=inputs.get("keep_frames_video_source", ""), fit=bool(inputs.get("branch_fit_latent")), base_model_type=ctx.get_base_model_type(model_type), model_def=ctx.get_model_def(model_type), latent_file=inputs.get("branch_latent_file"))
     if error == "no source video was found for the branch job" \
@@ -687,11 +800,13 @@ def validate_latent_branch_task(ctx, state, model_type, inputs):
 # (the model re-freezes it at every denoise step). With the default pixel
 # rule, the kept run is decoded from the file and the handoff overlap is
 # re-denoised; for an encoded-head family (the Wan text-to-video classes,
-# Ovi and Magi Human) that overlap tail is decoded and re-encoded as the
+# Ovi, Magi Human and MiniMax H3) that overlap tail is decoded and re-encoded as the
 # frozen head. The sidecar's kept windows carry over into the branch job's
 # own companion file. The model-side substitution is per family (Wan: the
-# i2v guide latents or the ti2v source latents; LongCat: the cond latents run).
-# The frame math lives in shared/utils/latent_io.branch_head_window.
+# i2v guide latents or the ti2v source latents; LongCat: the cond latents run;
+# H3: the 5/17 bridge re-encoded onto the 2+5k head grid).
+# The frame math lives in shared/utils/latent_io.branch_head_window for the
+# linear families and latent_io.h3_pixel_branch_head_plan for the 5/17 grid.
 # ---------------------------------------------------------------------------
 
 # The actual prefix support is the per-family layout table below. A base type
@@ -731,6 +846,8 @@ _BRANCH_PREFIX_LAYOUTS = {
     # family-stable (the VAE identity is checked on top of it).
     "minimax_h3_fl2va": (0, 0, 16, 24),
     "minimax_h3_fl2va_pruned": (0, 0, 16, 24),
+    "minimax_h3_control": (0, 0, 16, 24),
+    "minimax_h3_control_pruned": (0, 0, 16, 24),
     "minimax_h3_ref2va": (0, 0, 16, 24),
     "minimax_h3_ref2va_pruned": (0, 0, 16, 24),
     "minimax_h3_tts_ref2va_pruned": (0, 0, 16, 24),
@@ -748,16 +865,211 @@ _BRANCH_PREFIX_LAYOUTS = {
 }
 
 
+# The per-generation branch-head choice labels are intent-based: what the
+# choice does to the join and to the frames before the cut, not the engine's
+# internal setting name.
+BRANCH_HEAD_MODE_LABELS = {
+    "pixel_rule": "Rebuild overlap for continuous motion",
+    "full_freeze": "Keep pre-cut latents exact (motion restarts at the cut)",
+}
+
+
+def branch_head_modes(base_model_type, model_def):
+    """The branch-head modes this model family actually supports.
+
+    A carried-prefix branch can freeze the pre-cut latents verbatim or rebuild
+    the handoff pixels. Both are offered only where the family has a
+    ``branch_pixel_rule``; LTX2 is rebuilt-guide only (no verbatim freeze), and
+    a carried-prefix family that declares no rule is exact-freeze only.
+    Families without a carried-prefix layout have no head-mode choice at all:
+    their pre-cut section is rebuilt by re-compression.
+    """
+    base_model_type = str(base_model_type or "")
+    if base_model_type not in _BRANCH_PREFIX_LAYOUTS:
+        return []
+    if branch_pixel_rule_capability(base_model_type, model_def) is None:
+        return ["full_freeze"]
+    if _is_ltx2_family(base_model_type, model_def):
+        # The carried-prefix LTX2 classes always build a decoded guide; their
+        # legacy full-freeze plan is not a verbatim freeze.
+        return ["pixel_rule"]
+    return ["pixel_rule", "full_freeze"]
+
+
+def default_branch_head_mode(base_model_type, model_def):
+    """The model-derived default for a job whose ``branch_head_mode`` is absent.
+
+    Rebuild overlap is the default wherever it is supported; exact freeze is
+    the only mode for families with no pixel rule. ``None`` means the family
+    has no carried-prefix head mode.
+    """
+    modes = branch_head_modes(base_model_type, model_def)
+    return modes[0] if modes else None
+
+
+def branch_head_mode_choices(base_model_type, model_def):
+    """The filtered dropdown choices, each labelled by its intent."""
+    modes = branch_head_modes(base_model_type, model_def)
+    capability = branch_pixel_rule_capability(base_model_type, model_def)
+    choices = []
+    for mode in modes:
+        if mode == "pixel_rule":
+            label = BRANCH_HEAD_MODE_LABELS["pixel_rule"]
+            if capability == "encoded_head":
+                label += " (re-encoded head)"
+            elif capability == "guide_pixels":
+                label += " (decoded guide)"
+        else:
+            label = BRANCH_HEAD_MODE_LABELS["full_freeze"]
+        choices.append((label, mode))
+    return choices
+
+
+def validate_branch_head_mode(base_model_type, model_def, mode):
+    """Validate an explicit branch head mode against the model's capability.
+
+    Returns ``(resolved_mode, error)``. An absent mode resolves to the
+    model-derived default; an explicit mode that this model does not support is
+    refused rather than silently converted. A family with no carried prefix
+    accepts no explicit mode (the job rebuilds its pre-cut section).
+    """
+    modes = branch_head_modes(base_model_type, model_def)
+    mode_text = str(mode or "").strip()
+    if not modes:
+        if len(mode_text) > 0:
+            return None, (
+                f"this model has no carried-prefix branch head mode; "
+                f"branch_head_mode {mode_text!r} is not available"
+            )
+        return None, ""
+    if len(mode_text) == 0:
+        return default_branch_head_mode(base_model_type, model_def), ""
+    if mode_text not in modes:
+        return None, (
+            f"branch head mode {mode_text!r} is not available for this model; "
+            f"available mode(s): {', '.join(modes)}"
+        )
+    return mode_text, ""
+
+
+def branch_head_mode_note(base_model_type, model_def, mode=None, blockers=None):
+    """The persistent availability note beside the selector.
+
+    It says which mode(s) exist and what the current choice does. For H3 it
+    names the job modes that prevent a carried prefix; those jobs still run and
+    rebuild the pre-cut section instead of being refused.
+    """
+    modes = branch_head_modes(base_model_type, model_def)
+    if not modes:
+        return ""
+    mode = str(mode or "").strip() or default_branch_head_mode(base_model_type, model_def)
+    if mode not in modes:
+        return f"Branch head mode {mode!r} is not available for this model; available mode(s): {', '.join(modes)}."
+    blockers = [str(blocker) for blocker in (blockers or []) if str(blocker).strip()]
+    if mode == "full_freeze" and blockers and _is_h3_family(base_model_type, model_def):
+        return ("Exact freeze copies the pre-cut latents unchanged; motion restarts at the cut. "
+                "This job cannot freeze the carried prefix because of "
+                + " and ".join(blockers)
+                + "; it still runs and rebuilds the pre-cut section (the job log names it).")
+    if len(modes) == 1:
+        if mode == "pixel_rule":
+            if _is_ltx2_family(base_model_type, model_def):
+                return ("Only the rebuild mode is available: LTX2 decodes the kept region into its "
+                        "branch guide; it has no verbatim freeze path.")
+            capability = branch_pixel_rule_capability(base_model_type, model_def)
+            if capability == "encoded_head":
+                return ("Only the rebuild mode is available: the handoff tail is decoded and "
+                        "re-encoded as the branch head; the verbatim freeze is not available.")
+            if capability == "guide_pixels":
+                return ("Only the rebuild mode is available: the kept run is decoded into the "
+                        "branch guide and the handoff overlap is re-denoised; the verbatim freeze "
+                        "is not available.")
+            return ("Only the rebuild mode is available: the handoff overlap is re-denoised; "
+                    "the verbatim freeze is not available.")
+        if _is_h3_family(base_model_type, model_def):
+            text = "Only the exact freeze mode is available: MiniMax H3 freezes the kept latents where its prefix can be frozen."
+            if blockers:
+                text += (" This job cannot freeze the carried prefix because of "
+                         + " and ".join(blockers)
+                         + "; it still runs and rebuilds the pre-cut section (the job log names it).")
+            else:
+                text += (" Job modes that block the frozen prefix (PDD, two-phase tiling, "
+                         "control-video audio/refinement, outpainting) rebuild the pre-cut section "
+                         "instead; the job log names the blocker.")
+            return text
+        return ("Only the exact freeze mode is available: this model has no pixel rule; "
+                "the pre-cut latents are copied unchanged and motion restarts at the cut.")
+    if mode == "pixel_rule":
+        capability = branch_pixel_rule_capability(base_model_type, model_def)
+        if capability == "encoded_head":
+            return ("Rebuild overlap keeps motion continuous across the cut; the handoff tail "
+                    "is decoded and re-encoded as the branch head, so the handoff is not "
+                    "bit-identical. Exact freeze copies the pre-cut latents and restarts motion at the cut.")
+        if capability == "guide_pixels":
+            return ("Rebuild overlap keeps motion continuous across the cut; the kept run is "
+                    "decoded into the branch guide, so the handoff is not bit-identical. Exact "
+                    "freeze copies the pre-cut latents and restarts motion at the cut.")
+        return ("Rebuild overlap keeps motion continuous across the cut; the handoff is not "
+                "bit-identical. Exact freeze copies the pre-cut latents and restarts motion at the cut.")
+    return ("Exact freeze copies the pre-cut latents unchanged; motion restarts at the cut. "
+            "Rebuild overlap is available for a continuous handoff (not bit-identical).")
+
+
+def h3_branch_blockers(base_model_type, model_def, guidance_phases=1,
+                       video_prompt_type="", audio_prompt_type="",
+                       denoising_strength=1.0, outpainting_dims=None):
+    """The H3 job modes that prevent the carried prefix from being frozen.
+
+    These are not a refusal: the branch still runs and rebuilds the pre-cut
+    section, and the job log names the blockers. They are used by the UI note
+    and the runtime warning so both say the same thing.
+    """
+    model_def = model_def or {}
+    if not _is_h3_family(base_model_type, model_def):
+        return []
+    blockers = []
+    try:
+        phases = int(guidance_phases or 1)
+    except (TypeError, ValueError):
+        phases = 1
+    if phases > 1:
+        try:
+            from models.minimax_h3.pipeline import H3_PHASE_2_TILING_FLAG
+        except Exception:
+            H3_PHASE_2_TILING_FLAG = "~"
+        if H3_PHASE_2_TILING_FLAG in str(video_prompt_type or ""):
+            blockers.append("two-phase with tiling")
+    if model_def.get("pdd", False):
+        blockers.append("PDD")
+    _h3_ref2va = str(base_model_type or "") in (
+        "minimax_h3_ref2va", "minimax_h3_ref2va_pruned",
+        "minimax_h3_tts_ref2va_pruned", "viggle_animate",
+    )
+    if "2" in str(audio_prompt_type or "") and not _h3_ref2va:
+        blockers.append("the control-video audio mode")
+    try:
+        strength = float(denoising_strength if denoising_strength is not None else 1.0)
+    except (TypeError, ValueError):
+        strength = 1.0
+    if "G" in str(video_prompt_type or "") and strength < 1.0:
+        blockers.append("the control-video refinement mode")
+    if outpainting_dims is not None:
+        blockers.append("outpainting")
+    return blockers
+
+
 def _branch_prefix_advisory(ctx, model_type, head_mode=None):
     """The one-line advisory for the branch info box, read from the selected
-    head mode. The default ``pixel_rule`` re-denoises the handoff overlap;
-    on an ``encoded_head`` family it decodes the kept tail and re-encodes it
-    as the frozen head, so the handoff is not bit-identical. ``full_freeze``
-    copies the kept latents verbatim and re-freezes them. A family whose base
-    type is not in ``_BRANCH_PREFIX_LAYOUTS`` keeps the pre-cut section by
-    re-compression regardless of the mode. Returns "" for a full-freeze branch
-    with a carried prefix (bit-identical) or a family that does not write
-    latent files at all.
+    head mode. The model-derived default is used when the job carries no mode.
+    The default rebuild mode re-denoises the handoff overlap; on an
+    ``encoded_head`` family it decodes the kept tail and re-encodes it as the
+    frozen head, so the handoff is not bit-identical. ``full_freeze`` copies
+    the kept latents verbatim where the family has a full-freeze path; LTX2
+    has no such path. A mode the model does not support is named as unavailable
+    and refused, never converted silently. A family whose base type is not in
+    ``_BRANCH_PREFIX_LAYOUTS`` keeps the pre-cut section by re-compression
+    regardless of the mode. Returns "" for a supported full-freeze branch or a
+    family that does not write latent files at all.
     """
     base_model_type = str(ctx.get_base_model_type(model_type) or "")
     model_def = ctx.get_model_def(model_type)
@@ -765,12 +1077,52 @@ def _branch_prefix_advisory(ctx, model_type, head_mode=None):
         return ""
     if base_model_type not in _BRANCH_PREFIX_LAYOUTS:
         return "Note: this model keeps the pre-cut section by re-compression, not bit-identically."
-    mode = str(head_mode or ctx.server_config.get("latent_branch_head_mode") or "pixel_rule").strip()
+    modes = branch_head_modes(base_model_type, model_def)
+    mode = str(head_mode or "").strip() or default_branch_head_mode(base_model_type, model_def)
+    is_ltx2 = _is_ltx2_family(base_model_type, model_def)
     capability = branch_pixel_rule_capability(base_model_type, model_def)
-    if mode == "pixel_rule" and capability is not None:
+    if mode not in modes:
+        if is_ltx2 and mode == "full_freeze":
+            return ("Note: LTX2 has no full-freeze path; full_freeze is not available for this "
+                    "model. Only pixel_rule is supported: the kept run is decoded into the branch "
+                    "guide, not copied verbatim.")
+        if capability is None and mode == "pixel_rule":
+            return ("Note: this model has no pixel_rule; pixel_rule is not available and the "
+                    "job is refused. Only full_freeze is supported: the kept latents are copied "
+                    "verbatim where the prefix can be frozen.")
+        return (f"Note: branch head mode {mode!r} is not available for this model; "
+                f"available mode(s): {', '.join(modes)}. The branch job is refused.")
+    if len(modes) == 1:
+        if mode == "full_freeze":
+            if is_ltx2:
+                return ("Note: LTX2 has no full-freeze path; full_freeze is not available for this "
+                        "model. Only pixel_rule is supported: the kept run is decoded into the "
+                        "branch guide, not copied verbatim.")
+            if _is_h3_family(base_model_type, model_def):
+                return ("Note: MiniMax H3 freezes the kept latents where its prefix can be frozen; "
+                        "PDD, tiled two-phase, control-video audio/refinement, or outpainting "
+                        "rebuild the pre-cut section instead (the job log names the blocker).")
+            return ""
+        if is_ltx2:
+            return "Note: LTX2 uses the decoded kept run as the branch guide (pixel_rule); it has no full-freeze path."
         if capability == "encoded_head":
-            return "Note: with the default pixel_rule, this model re-encodes the handoff tail as the branch head; full_freeze keeps the pre-cut latents verbatim."
-        return "Note: with the default pixel_rule, this model re-denoises the handoff overlap; full_freeze keeps the pre-cut latents verbatim."
+            return ("Note: only pixel_rule is available; the handoff tail is decoded and re-encoded "
+                    "as the branch head, so the handoff is not bit-identical.")
+        if capability == "guide_pixels":
+            return ("Note: only pixel_rule is available; the kept run is decoded into the branch "
+                    "guide and the handoff overlap is re-denoised, so the handoff is not bit-identical.")
+        return ("Note: only pixel_rule is available; the handoff overlap is re-denoised, so the "
+                "handoff is not bit-identical.")
+    if mode == "pixel_rule":
+        if capability == "encoded_head":
+            return ("Note: with pixel_rule, this model re-encodes the handoff tail as the branch "
+                    "head; full_freeze keeps the pre-cut latents verbatim.")
+        if capability == "guide_pixels":
+            return ("Note: with pixel_rule, this model decodes the kept run into the branch guide "
+                    "and re-denoises the handoff overlap; full_freeze keeps the pre-cut latents "
+                    "verbatim.")
+        return ("Note: with pixel_rule, this model re-denoises the handoff overlap; full_freeze "
+                "keeps the pre-cut latents verbatim.")
     return ""
 
 
@@ -965,14 +1317,17 @@ def _prepare_branch_prefix(entry, branch_point, carried, *, base_model_type, vid
     """Fit check + head-window plan for a sidecar-sourced branch prefix.
 
     Returns ``(prefix, error)``. ``prefix`` is None unless the job's model can take the
-    sidecar's kept latents verbatim - the family's layout and spatial size, a matching
-    VAE identity, a head window that fits the kept run - and the error then names the
-    fresh-encode fallback the job keeps. A returned prefix carries the kept latents, the
-    head window geometry and the bookkeeping the new sidecar needs.
+    sidecar's kept latents in the shape its layout and VAE identity support - the
+    family's spatial grid, a matching checkpoint, a head window that fits the kept run -
+    and the error then names the fresh-encode fallback the job keeps. A returned prefix
+    carries the kept latents (the tail under the pixel rule), the head window geometry
+    and the bookkeeping the new sidecar needs.
 
-    MiniMax H3 plans through :func:`latent_io.h3_branch_head_plan`, so the plan and the
-    decode job's own arithmetic cannot drift; every other family uses
-    ``branch_head_window``.
+    MiniMax H3 plans through :func:`latent_io.h3_pixel_branch_head_plan` for the
+    encoded-head rule and :func:`latent_io.h3_branch_head_plan` for the full freeze, so
+    the plan and the decode job's own arithmetic cannot drift; every other family uses
+    ``branch_head_window``. H3's pixel rule is continuous-motion parity on the 5/17 grid,
+    not the 18-frame classic overlap.
 
     ``audio_entry`` gives the head window a frozen audio prefix instead of a waveform
     re-encode, in the layout the family stores it in; the pixel rule slices the bridge's
@@ -980,18 +1335,22 @@ def _prepare_branch_prefix(entry, branch_point, carried, *, base_model_type, vid
     the job's video VAE identity.
 
     ``head_mode`` picks the freeze shape: "full_freeze" freezes the whole kept run, video
-    and audio; "pixel_rule" freezes the tail N latents and re-denoises the O-frame bridge
-    around them (N and O from :func:`latent_io.tail_latents_for_overlap` on
-    ``reuse_frames``). A family gets the rule only when it declares ``branch_pixel_rule`
+    and audio; "pixel_rule" freezes the tail N latents and re-encodes/re-denoises the O-frame bridge
+    around them (N and O from :func:`latent_io.tail_latents_for_overlap` for the linear
+    families, :func:`latent_io.h3_tail_latents_for_overlap` for H3, on ``reuse_frames``).
+    A family gets the rule only when it declares ``branch_pixel_rule``
     (see :func:`branch_pixel_rule_capability`), and the prefix's ``head_mode`` says which
     shape this job got. A cut at the window's committed end also returns
     ``head_frame_num`` / ``head_output`` / ``head_trim_new`` whenever the plan derives
     them, and the request is then the segment on top of the kept run.
 
-    ``conditioning`` forces the full freeze: a Control Video, a mask or reference images
-    condition only the new segment, so the re-denoised pixel-rule bridge is not combined
-    with them. The returned prefix then carries ``conditioning_start_frame`` — the first
-    model-window frame after the branch's guide — for the model to start those inputs at.
+    ``conditioning`` forces the full freeze for the LTX2 conditioning path: its
+    Control Video, mask or reference grids condition only the new segment, so the
+    re-denoised pixel-rule bridge is not combined with them. The returned prefix
+    then carries ``conditioning_start_frame`` — the first model-window frame after
+    the branch's guide — for the model to start those inputs at. H3 Ref2VA and
+    LongCat Avatar reference images use their own model-side paths and are passed
+    without this flag, so they keep the selected head mode.
     """
     layout = _BRANCH_PREFIX_LAYOUTS.get(str(base_model_type or ""))
     if layout is None:
@@ -1053,14 +1412,22 @@ def _prepare_branch_prefix(entry, branch_point, carried, *, base_model_type, vid
             return None, (f"the latent size recorded in the source latent file ({int(prefix_latents.shape[2])}x{int(prefix_latents.shape[3])}) does not match the canvas of this job "
                           f"({_latent_h}x{_latent_w})")
     if is_h3:
-        # MiniMax H3: the sidecar-only committed-totals plan
-        # (see the function docstring). It rejects points the shared
-        # helper would have planned silently (a cut claimed outside the
-        # containing window's committed range, a kept run off the
-        # 2+5k grid), and the fresh-encode fallback takes over
-        # for them.
+        # MiniMax H3: its own piecewise plan. The pixel rule slices the source
+        # tail on the 2+5k grid and decodes/re-encodes the 5+17k bridge; the
+        # full freeze keeps the committed-totals arithmetic. Both reject points
+        # the shared helper would have planned silently (a cut claimed outside
+        # the containing window's committed range, a kept run off the grid).
+        window_defaults = (model_def or {}).get("sliding_window_defaults") or {}
+        min_frames = int(window_defaults.get("window_min") or 124)
+        max_frames = int(window_defaults.get("window_max") or 481)
         try:
-            head = latent_io.h3_branch_head_plan(entry, branch_point, int(video_length or 0))
+            if pixel_rule:
+                head = latent_io.h3_pixel_branch_head_plan(
+                    entry, branch_point, int(video_length or 0),
+                    overlap_frames=reuse_frames,
+                    min_frames=min_frames, max_frames=max_frames)
+            else:
+                head = latent_io.h3_branch_head_plan(entry, branch_point, int(video_length or 0))
         except ValueError as err:
             return None, str(err)
     else:
@@ -1096,20 +1463,20 @@ def _prepare_branch_prefix(entry, branch_point, carried, *, base_model_type, vid
         # the kept region the assembly splices is the window's committed run,
         # which already excludes its head share. Either way a tail trim drops
         # committed frames from the kept decode, so it always rejects.
-        # (For H3 the plan's ``clean_window_end`` is the same full-freeze test
-        # over the same recorded trims; H3 never takes the pixel rule.)
-        if is_h3 and not head["clean_window_end"] or not is_h3 and (
-                tail_trim_k > 0 or (not pixel_rule and head_trim_k > 1)):
+        # For H3 the full freeze keeps its ``clean_window_end`` test; the pixel
+        # rule decouples the frozen tail from the window's own decoded head, so
+        # any head share is clean there. Both still reject a tail trim, which
+        # drops committed frames from the kept decode.
+        if is_h3:
+            if tail_trim_k > 0 or (not pixel_rule and not head["clean_window_end"]):
+                return None, f"the branch point ends a window trimmed by {head_trim_k} head / {tail_trim_k} tail frame(s); the prefix substitution only supports clean window ends"
+        elif tail_trim_k > 0 or (not pixel_rule and head_trim_k > 1):
             return None, f"the branch point ends a window trimmed by {head_trim_k} head / {tail_trim_k} tail frame(s); the prefix substitution only supports clean window ends"
         decoded_window = int(head["decoded_window"])
         if is_h3:
-            # The plan's Case B values: the overlap and the guide are the
-            # window's committed kept region (the fresh standard window
-            # re-decodes it as its head, and the one-shot decode slices
-            # it as the continuation). For a t2v window that equals the
-            # decoded run minus the head share the v2 arithmetic used;
-            # the i2v image slot counts in the committed region (one
-            # more frame).
+            # The plan's Case B values: for H3 pixel_rule these are the
+            # encoded bridge O (the assembly drops it); the source kept region
+            # is committed from its own cut block.
             assembly_overlap = int(head["assembly_overlap"])
             guide_frames = int(head["guide_frames"])
         else:
@@ -1123,16 +1490,18 @@ def _prepare_branch_prefix(entry, branch_point, carried, *, base_model_type, vid
                 # duplicates what precedes it is the head share, so the overlap is the run without it.
                 assembly_overlap = max(1, decoded_window - head_trim_k)
                 guide_frames = decoded_window
-        if not is_h3 and pixel_rule and int(head.get("frame_num") or 0) > 0:
-            # The plan's own head geometry: the re-denoised overlap plus the request rounded up to
-            # the latent grid, the overshoot trimmed. The request rides on top of the frozen head
-            # instead of spending the window's own budget.
+        if pixel_rule and int(head.get("frame_num") or 0) > 0:
+            # The plan's own head geometry: the encoded/re-denoised overlap plus
+            # the request rounded up to the latent grid, the overshoot trimmed.
+            # The request rides on top of the frozen head instead of spending
+            # the window's own budget.
             head_frame_num = int(head["frame_num"])
             head_output = max(1, int(head["new_frames"]))
             head_trim_new = int(head["tail_trim_new"])
         else:
-            # The full freeze (and the H3 piecewise layout) keep the caller's first-window geometry:
-            # the frozen prefix fills the window, so the tail windows make up the request.
+            # The full freeze (and the H3 committed-totals Case A/B) keep the
+            # caller's first-window geometry: the frozen prefix fills the
+            # window, so the tail windows make up the request.
             head_frame_num = None
             head_output = None
             head_trim_new = 0
@@ -1171,8 +1540,12 @@ def _prepare_branch_prefix(entry, branch_point, carried, *, base_model_type, vid
     prefix_audio = None
     if pixel_rule:
         if audio_entry is not None:
-            prefix_audio = latent_io.branch_audio_prefix_latents(
-                audio_entry, entry, branch_point, bridge_frames=int(assembly_overlap))
+            if is_h3:
+                prefix_audio = latent_io.h3_branch_audio_prefix_latents(
+                    audio_entry, entry, branch_point, bridge_frames=int(assembly_overlap))
+            else:
+                prefix_audio = latent_io.branch_audio_prefix_latents(
+                    audio_entry, entry, branch_point, bridge_frames=int(assembly_overlap))
     elif str(base_model_type or "").startswith("ltx2") and audio_entry is not None:
         prefix_audio = latent_io.branch_audio_prefix_latents(audio_entry, entry, branch_point)
     elif is_h3 and audio_entry is not None:
@@ -1256,10 +1629,18 @@ def _prepare_branch_prefix(entry, branch_point, carried, *, base_model_type, vid
         prefix["head_prefix_latents"] = int(head["head_prefix_latents"])
         prefix["overlap_latents"] = int(head["overlap_latents"])
         prefix["overlap_decoded"] = int(head["overlap_decoded"])
-        # The frozen audio bridge in audio latent steps: the writer drops the same steps from the
-        # head window's recording, because the cut block already carries them.
-        prefix["audio_bridge_latents"] = (int(prefix_audio.shape[2])
-                                          if torch.is_tensor(prefix_audio) and prefix_audio.dim() == 4 else 0)
+        # The frozen audio bridge in audio latent steps: the writer drops the
+        # same steps from the head window's recording, because the cut block
+        # already carries them. H3's splice stores the bridge in the batched
+        # [1, 32, 2, N] tensor; the linear families store it in one tensor.
+        _bridge_count = 0
+        if torch.is_tensor(prefix_audio) and prefix_audio.dim() == 4:
+            _bridge_count = int(prefix_audio.shape[2])
+        elif isinstance(prefix_audio, dict):
+            _batched = prefix_audio.get("batched")
+            if torch.is_tensor(_batched) and _batched.dim() == 4:
+                _bridge_count = int(_batched.shape[-1])
+        prefix["audio_bridge_latents"] = _bridge_count
     return prefix, ""
 
 
@@ -1402,8 +1783,8 @@ def _recorded_branch_head_mode(branch_prefix):
 
     "pixel_rule" when the plan cut this job under the rule, None otherwise (a file
     without the field reads as a full freeze). The plan decides it, never the window's
-    latents: a rule window is guided by a decode of the kept run and matches the source
-    latents only by accident.
+    latents: a rule window is guided by a decode or encoded from the kept run's tail and
+    matches the source latents only by accident.
     """
     if branch_prefix is None or str(branch_prefix.get("head_mode") or "") != "pixel_rule":
         return None
@@ -1548,32 +1929,42 @@ def _all_latent_sidecar(ctx, latent_entry, latent_audio_entry, window_no, latent
     # assembly (they must be recorded exactly so the decode job can
     # re-assemble the original video).
     head_trim = int(post_decode_pre_trim) + int(trim_first_frames)
-    # The H3 branch head window's mode, or None: "frozen" (a mid-cut keeps the kept latents
-    # at the tensor head), "anchor" (the window-end substitution re-anchors frame 0), or
-    # "rejected-end" (the grid check rejected the kept run, so the head is a fresh encode).
+    # The H3 branch head window's mode, or None: "frozen" (a full-freeze mid-cut
+    # keeps the kept latents at the tensor head), "pixel_rule" (the encoded-head
+    # bridge is frozen and the assembly drops it), "anchor" (the full-freeze
+    # window-end substitution re-anchors frame 0), or "rejected-end" (the grid
+    # check rejected the kept run, so the head is a fresh encode).
     #
-    # Beside it the linear-family head mode (LTX2, Wan): "pixel_rule" when the plan cut this
-    # job under the rule, else None. The plan decides it, not the latents the window returns: a
-    # rule window is guided by a decode and never holds the kept latents themselves.
+    # Beside it the linear-family head mode (LTX2, Wan): "pixel_rule" when the
+    # plan cut this job under the rule, else None. The plan decides it, not the
+    # latents the window returns: an H3 rule window is an encode of the decoded
+    # kept tail, and a linear rule window is guided by a decode; neither holds
+    # the source kept latents themselves.
 
     _h3_branch_mode = None
     _branch_head_mode = None
     if window_no == 1 and branch_sidecar is not None:
         if is_h3:
-            # H3 still freezes the carried latents verbatim, in its own working dtype, so its mode is
-            # read from the run; the comparison tolerates that dtype round trip.
-            _prefix = branch_sidecar.get("prefix_latents")
-            _head_latents = latent_io.payload_latents(latent_entry)
-            _prefix_honored = (
-                _prefix is not None and _head_latents is not None
-                and int(_head_latents.shape[1]) >= int(_prefix.shape[1])
-                and torch.allclose(_head_latents[:, :int(_prefix.shape[1])].float(), _prefix.float(), rtol=2e-2, atol=1e-2))
-            if int(latent_entry.get("h3_anchor_head") or 0) == 1:
-                _h3_branch_mode = "anchor"
-            elif _prefix_honored:
-                _h3_branch_mode = "frozen"
-            elif branch_sidecar.get("cut_at_window_end"):
-                _h3_branch_mode = "rejected-end"
+            if str(branch_sidecar.get("head_mode") or "") == "pixel_rule":
+                # The H3 pipeline decoded the kept region's tail and re-encoded it
+                # as the frozen head, so the head is not the file's tail verbatim.
+                _h3_branch_mode = "pixel_rule"
+                _branch_head_mode = "pixel_rule"
+            else:
+                # H3 full freeze keeps the carried latents in its own working
+                # dtype; the comparison tolerates that dtype round trip.
+                _prefix = branch_sidecar.get("prefix_latents")
+                _head_latents = latent_io.payload_latents(latent_entry)
+                _prefix_honored = (
+                    _prefix is not None and _head_latents is not None
+                    and int(_head_latents.shape[1]) >= int(_prefix.shape[1])
+                    and torch.allclose(_head_latents[:, :int(_prefix.shape[1])].float(), _prefix.float(), rtol=2e-2, atol=1e-2))
+                if int(latent_entry.get("h3_anchor_head") or 0) == 1:
+                    _h3_branch_mode = "anchor"
+                elif _prefix_honored:
+                    _h3_branch_mode = "frozen"
+                elif branch_sidecar.get("cut_at_window_end"):
+                    _h3_branch_mode = "rejected-end"
         elif str(branch_sidecar.get("head_mode") or "") == "pixel_rule":
             _branch_head_mode = "pixel_rule"
     if window_no == 1 and branch_sidecar is not None:
@@ -1581,7 +1972,19 @@ def _all_latent_sidecar(ctx, latent_entry, latent_audio_entry, window_no, latent
         # trim that lets the decode re-assemble the video the job wrote. The carried kept latents
         # are the kept region itself and are not an overlap to trim.
         if is_h3:
-            if _h3_branch_mode == "frozen":
+            if _h3_branch_mode == "pixel_rule":
+                # The encoded-head window freezes the O-frame bridge the guide
+                # was held on; the assembly drops it, so the block's head share
+                # is O. The clamped shape (kept == overlap) is the exception:
+                # that head is the whole kept region, no cut block is inserted,
+                # and the window keeps its own trim.
+                _kept = int(branch_sidecar.get("kept_frames") or 0)
+                _overlap = int(branch_sidecar.get("assembly_overlap") or 0)
+                if _kept != _overlap:
+                    head_trim = _overlap
+                else:
+                    head_trim = int(branch_sidecar.get("containing_window_head_trim") or 0)
+            elif _h3_branch_mode == "frozen":
                 # The frozen head decodes the kept latents at its own head, where the assembly splices a
                 # fresh decode in, so the head trim is the rebuilt history plus the plan's assembly
                 # overlap and the block commits only the new latents' run.
@@ -1610,11 +2013,12 @@ def _all_latent_sidecar(ctx, latent_entry, latent_audio_entry, window_no, latent
             else:
                 head_trim = int(branch_sidecar.get("containing_window_head_trim") or 0)
         else:
-            # The full freeze (LTX2, Wan, Ovi, LongCat, Magi Human): the kept latents are frozen at the
+            # The full freeze (Wan, Ovi, LongCat, Magi Human): the kept latents are frozen at the
             # head of this window's own run, so the block carries the kept region and records the
             # containing window's own head trim. The exception is a window-end cut whose kept run
             # is longer than that frozen head: those frames come from a stand-alone decode, so the
-            # block records the assembly overlap it is trimmed by.
+            # block records the assembly overlap it is trimmed by. LTX2's legacy full_freeze
+            # planner shape is not a true frozen head; its engine decodes the kept run into a guide.
             _kept = int(branch_sidecar.get("kept_frames") or 0)
             _overlap = int(branch_sidecar.get("assembly_overlap") or 0)
             if bool(branch_sidecar.get("cut_at_window_end")) and _kept != _overlap:
@@ -1705,18 +2109,19 @@ def _all_latent_sidecar(ctx, latent_entry, latent_audio_entry, window_no, latent
         window_meta["branch_head_mode"] = "pixel_rule"
         window_meta["overlap_latents"] = int(branch_sidecar.get("overlap_latents") or 0)
         window_meta["overlap_decoded"] = int(branch_sidecar.get("overlap_decoded") or 0)
+    _pixel_head = (_h3_branch_mode == "pixel_rule" or _branch_head_mode == "pixel_rule")
     if branch_cut_video_block is not None and (
             _h3_branch_mode in ("frozen", "anchor")
-            or (_branch_head_mode == "pixel_rule"
+            or (_pixel_head
                 and int(branch_sidecar.get("kept_frames") or 0) != int(branch_sidecar.get("assembly_overlap") or 0))):
         # The kept region commits from its own block: the containing
         # window's cut block (its kept latents, the decoded run capped at
         # the cut — the full window itself for a window-end cut), whose
         # stand-alone decode is exactly the kept region the assembly
         # spliced into the written video. It is inserted ahead of this
-        # head window's block, which commits the new portion only. The rule takes the same
-        # insertion, except in the clamped shape (kept == overlap), where a cut block would
-        # duplicate the head.
+        # head window's block, which commits the new portion only. The rule
+        # takes the same insertion, except in the clamped shape (kept ==
+        # overlap), where a cut block would duplicate the head.
         latent_windows.append(dict(branch_cut_video_block))
     if _h3_branch_mode == "rejected-end" and branch_cut_video_block is not None:
         # The fresh head window's decoded region is not in the written
@@ -1726,7 +2131,7 @@ def _all_latent_sidecar(ctx, latent_entry, latent_audio_entry, window_no, latent
         # self-contained and its committed tiling matches the written
         # video.
         latent_windows.append(dict(branch_cut_video_block))
-    elif _h3_branch_mode in (None, "frozen", "anchor"):
+    elif _h3_branch_mode in (None, "frozen", "anchor", "pixel_rule"):
         latent_windows.append({"latents": window_latents, **window_meta})
     if latent_audio_entry is not None:
         # Where the written track joins: the kept region's audio ends here and this
@@ -3139,6 +3544,7 @@ def plan_branch_head_window(ctx, *, branch_latent_info, branch_prefix, branch_de
     import ``wgp``).
     """
     refusal = None
+    _is_ltx2 = _is_ltx2_family(base_model_type, window_plan.model_def)
     if image_start is not None and (branch_prefix is not None or branch_decode is not None):
         refusal = ("From latent: a Start Image cannot be used on a branch: frame 0 is "
                    "the kept run's own start image or decoded frame. Run the job without "
@@ -3355,10 +3761,16 @@ def plan_branch_head_window(ctx, *, branch_latent_info, branch_prefix, branch_de
                 print("From latent: the first window is too small to hold the carried prefix, so it uses a fresh encode for this run (the pre-cut part of the output video is rebuilt from the kept windows of the source latent file).")
             else:
                 if str(branch_prefix.get("head_mode") or "") != "pixel_rule":
-                    # The full freeze copies the kept latents into the head window
-                    # verbatim; the pixel rule rebuilds them from the decoded guide
-                    # frames, so it has nothing carried unchanged to announce.
-                    print(f"From latent: the first {_prefix_latent_count} latents of the first window keep the values of the source latent file unchanged, the branch point being the committed end of the contained window.")
+                    if _is_ltx2:
+                        # LTX2 has no full-freeze path: the request still plans a
+                        # legacy prefix, but the LTX2 engine decodes it into the
+                        # head window's guide instead of carrying it verbatim.
+                        print(f"From latent: LTX2 has no full-freeze path; the first {_prefix_latent_count} latents are decoded into the first window's guide, not carried verbatim; the new branch is generated after the cut.")
+                    else:
+                        # The full freeze copies the kept latents into the head window
+                        # verbatim; the pixel rule rebuilds them from the decoded guide
+                        # frames, so it has nothing carried unchanged to announce.
+                        print(f"From latent: the first {_prefix_latent_count} latents of the first window keep the values of the source latent file unchanged, the branch point being the committed end of the contained window.")
             default_windows = [dict(window) for window in default_windows_template]
             if not scheduler_active:
                 sliding_window = len(default_windows) > 1 or default_windows[0]["overlap_frames"] > 0
@@ -3380,7 +3792,10 @@ def plan_branch_head_window(ctx, *, branch_latent_info, branch_prefix, branch_de
             _plan_prefix = "From latent"
             _plan_kept = int(branch_prefix["kept_frames"])
             _plan_mode = str(branch_prefix.get("head_mode") or "full_freeze")
-            _plan_kept_part = f"kept {_plan_kept} ({'pixel rule' if _plan_mode == 'pixel_rule' else 'verbatim'})"
+            if _is_ltx2 and _plan_mode != "pixel_rule":
+                _plan_kept_part = f"kept {_plan_kept} (LTX2 decoded guide, not verbatim)"
+            else:
+                _plan_kept_part = f"kept {_plan_kept} ({'pixel rule' if _plan_mode == 'pixel_rule' else 'verbatim'})"
         elif branch_decode is not None:
             _plan_prefix = "From latent"
             _plan_kept = int(branch_decode[1])

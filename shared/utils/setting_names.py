@@ -27,6 +27,7 @@ DEPRECATED_SETTING_KEYS = frozenset({
     "temporal_upsampler_parameters", "spatial_upsampler_prompt", "spatial_upsampler_reference_images", "spatial_upsampler_param", "spatial_upsampler_param2",
     "scheduler_type", "shift", "adaptive_switch", "MMAudio_setting", "MMAudio_prompt", "MMAudio_neg_prompt", "seedvc_voice_sample", "seedvc_voice_sample2",
     "fps", "sampling_steps", "sampler_solver", "sample_solvers", "enhanced_prompt", "enhanced_alt_prompt", "audio_postprocess", "audio_cfg_scale", "pace", "exaggeration",
+    "latent_branch_head_mode",
     "override_profile", "override_compile", "override_attention",
 })
 

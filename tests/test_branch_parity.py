@@ -1338,24 +1338,26 @@ def longcat_prefix(base_model_type, cut, request, *, overlap=WAN_OVERLAP,
     return prefix
 
 
-def test_the_three_new_families_declare_their_head_door():
-    # Read from the handlers themselves: LongCat's video class names the door a
-    # continuation reads, its two avatar classes say nothing yet, and both Magi arches
-    # name the frozen encode.
+def test_the_longcat_and_magi_families_declare_their_head_door():
+    # Read from the handlers themselves: LongCat's video and avatar classes name
+    # the decoded-guide door a continuation reads, and both Magi arches name the
+    # frozen encode.
     from models.longcat.longcat_handler import family_handler as longcat_family_handler
     from models.magi_human.magi_human_handler import family_handler as magi_family_handler
     longcat_defs = {name: longcat_family_handler.query_model_def(name, {})
                     for name in longcat_family_handler.query_supported_types()}
     magi_defs = {name: magi_family_handler.query_model_def(name, {})
                  for name in magi_family_handler.query_supported_types()}
-    assert {n for n, d in longcat_defs.items() if d.get("branch_pixel_rule")} == {LONGCAT}
-    assert longcat_defs[LONGCAT]["branch_pixel_rule"] == "guide_pixels"
+    assert {n for n, d in longcat_defs.items() if d.get("branch_pixel_rule")} == {
+        LONGCAT, LONGCAT_AVATAR, "longcat_avatar_v1_5"}
+    assert all(d["branch_pixel_rule"] == "guide_pixels" for d in longcat_defs.values()
+               if d.get("branch_pixel_rule"))
     assert {n for n, d in magi_defs.items() if d.get("branch_pixel_rule")} == {
         "magi_human", "magi_human_distill"}
     assert all(d["branch_pixel_rule"] == "encoded_head" for d in magi_defs.values())
     assert latent_jobs.branch_head_takes_rule(LONGCAT, longcat_defs[LONGCAT])
+    assert latent_jobs.branch_head_takes_rule(LONGCAT_AVATAR, longcat_defs[LONGCAT_AVATAR])
     assert latent_jobs.branch_head_takes_rule("magi_human_distill", magi_defs["magi_human_distill"])
-    assert not latent_jobs.branch_head_takes_rule(LONGCAT_AVATAR, longcat_defs[LONGCAT_AVATAR])
 
 
 def test_ovi_declares_the_encoded_head_like_the_plain_wan_classes():
@@ -1387,18 +1389,18 @@ def test_a_magi_job_takes_the_rule_only_when_the_family_declares_it():
     assert "overlap_decoded" not in plain
 
 
-def test_a_longcat_video_job_takes_the_door_and_an_avatar_job_does_not():
-    # One handler, two answers: the video class names the guide door and gets the bridge,
-    # the audio-and-identity avatar class declares nothing and keeps the kept run frozen.
+def test_a_longcat_video_and_avatar_job_take_the_declared_door():
+    # One handler, one declared guide door for the video and avatar classes: the
+    # shared branch engine builds the bridge from the kept run the same way.
     video = longcat_prefix(LONGCAT, WAN_WINDOW, 100, model_def=LONGCAT_GUIDE_DOOR)
-    avatar = longcat_prefix(LONGCAT_AVATAR, WAN_WINDOW, 100)
-    assert video["head_mode"] == "pixel_rule"
+    avatar = longcat_prefix(LONGCAT_AVATAR, WAN_WINDOW, 100, model_def=LONGCAT_GUIDE_DOOR)
+    assert video["head_mode"] == avatar["head_mode"] == "pixel_rule"
     assert (video["assembly_overlap"] == video["guide_frames"]
             == video["overlap_decoded"] == WAN_OVERLAP)
+    assert (avatar["assembly_overlap"] == avatar["guide_frames"]
+            == avatar["overlap_decoded"] == WAN_OVERLAP)
     assert int(video["prefix_latents"].shape[1]) == video["head_prefix_latents"]
-    assert avatar["head_mode"] == "full_freeze"
-    assert avatar["assembly_overlap"] == int(avatar["kept_frames"]) == WAN_WINDOW
-    assert video["head_frame_num"] != avatar["head_frame_num"]
+    assert int(avatar["prefix_latents"].shape[1]) == avatar["head_prefix_latents"]
 
 
 # ---------------------------------------------------------------------------

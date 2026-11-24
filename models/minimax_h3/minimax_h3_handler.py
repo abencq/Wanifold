@@ -746,6 +746,7 @@ class family_handler:
                 "text_encoder_URLs": [], "text_encoder_folder": None, "system_configs": {},
                 "prompt_enhancer_def": {"selection": [], "labels": {}, "default": ""},
                 "image_outputs": False, "v2i_switch_supported": False, "sliding_window": True, "video_continuation": False,
+                "branch_pixel_rule": None,
                 "sliding_window_size_locked": True,
                 "sliding_window_defaults": {**result["sliding_window_defaults"], "window_max": 124, "window_default": 124, "overlap_default": 18},
                 "extract_guide_from_window_start": True, "control_video_trim_disabled": False, "control_video_trim": False,
@@ -790,6 +791,7 @@ class family_handler:
                 "text_prompt_enhancer_max_tokens": 2048,
                 "video_prompt_enhancer_max_tokens": 2048,
                 "image_outputs": False, "v2i_switch_supported": False, "sliding_window": True, "video_continuation": False,
+                "branch_pixel_rule": None,
                 "resolution_budget": "1280x736",
                 "frames_minimum": VIGGLE_REMAKE_MIN_FRAMES,
                 "sliding_window_defaults": {"window_min": VIGGLE_REMAKE_MIN_FRAMES, "window_max": VIGGLE_REMAKE_MAX_FRAMES, "window_step": 17, "window_default": 294,
@@ -873,6 +875,10 @@ class family_handler:
             **({"accelerated": "native"} if pdd or vdn or veda or fasth3 or hyperflow else {}),
             **({"specialities": [{"name": "character consistency", "aliases": ["identity preservation"]}, {"name": "motion transfer", "description": "Transfer motion or camera from reference videos to image-reference characters."}]} if reference_mode else {}),
             "fps": 24,
+            # The H3 pipeline decodes the kept tail's 5/17 bridge and re-encodes
+            # it into the frozen head on the 2+5k latent grid; this declaration is
+            # the capability gate for that model-side path.
+            "branch_pixel_rule": "encoded_head",
             "v2i_switch_supported": True,
             "prompt_enhancer_video_duration": True,
             "frames_minimum": 107,

@@ -1114,16 +1114,19 @@ class MiniMaxH3Pipeline:
         if image_outputs:
             prefix_frames_count = 0
         audio_from_control_video = not image_outputs and not self.reference_mode and "2" in (audio_prompt_type or "")
-        # Latent Branch (Phase 3): the head window of a branch job takes the
-        # sidecar's kept latents verbatim, so the overlap is never re-encoded
-        # through the VAE. Case A freezes the kept latents at the head of the
-        # tensor (the window keeps the containing window's own geometry);
-        # Case B feeds them as the "history" condition rows of a standard
-        # window. The branch overlap stays raw: it sits on the piecewise
-        # 5+17k grid that the standard 1+17k overlap normalizer would shift.
+        # Latent Branch (Phase 3): a full-freeze head window takes the
+        # sidecar's kept latents verbatim; the H3 pixel rule decodes the kept
+        # region's tail (O = 5+17k frames) and re-encodes it into the N head
+        # latents (N = 2+5k), then freezes that encoded head. Case A is a
+        # mid-window cut; Case B is the explicit fresh-window path for a
+        # window-end cut, never inferred from the prefix's decoded length.
+        # The bridge stays on the piecewise 5+17k grid that the standard
+        # 1+17k overlap normalizer would shift.
         branch_case = None
         branch_prefix = None
         branch_audio = None
+        _pixel_rule = str(kwargs.get("branch_head_mode") or "") == "pixel_rule"
+        _cut_at_window_end = bool(kwargs.get("branch_cut_at_window_end"))
         _prefix_frames_count = int(prefix_frames_count or 0)
         _prefix_video = torch.as_tensor(prefix_latents) if prefix_latents is not None else None
         if _prefix_video is not None:
@@ -1149,7 +1152,12 @@ class MiniMaxH3Pipeline:
                 print("[WanGP][H3] Outpainting changes the window canvas; the latent branch prefix is not supported there; the head window uses a fresh encode for this run.")
             else:
                 _prefix_decoded = latent_io.h3_video_latent_pixel_frames(_prefix_t)
-                branch_case = "A" if _prefix_decoded == _prefix_frames_count else "B"
+                if _pixel_rule:
+                    # The explicit cut marker chooses the fresh-window Case B
+                    # path; the bridge's decoded length is not the case test.
+                    branch_case = "B" if _cut_at_window_end else "A"
+                else:
+                    branch_case = "A" if _prefix_decoded == _prefix_frames_count else "B"
                 branch_prefix = _prefix_video.detach().to(dtype=torch.float32, device="cpu")
                 _prefix_audio = prefix_audio_latents
                 if isinstance(_prefix_audio, dict):
@@ -1189,10 +1197,36 @@ class MiniMaxH3Pipeline:
             except Exception as exc:
                 raise latent_branch_head.BranchRefusal(
                     f"[WanGP][H3] The branch's kept region could not be decoded ({exc}); the branch keeps no other pixels than the latent file's.")
+        if _pixel_rule and branch_prefix is not None:
+            # H3 encoded-head pixel rule: decode the kept run's bridge (the
+            # raw prefix's 5+17k decoded length), re-encode those frames onto
+            # the window's 2+5k grid, and freeze the encoded head. The decode
+            # is the same kept-region decode the assembly uses; if it failed,
+            # the raw tail is decoded alone.
+            _bridge_frames = latent_io.h3_video_latent_pixel_frames(int(branch_prefix.shape[1]))
+            if branch_decoded_prefix is not None:
+                _kept_run = branch_decoded_prefix
+            else:
+                _kept_run = self.vae.decode(
+                    branch_prefix.unsqueeze(0).to(device=self.device, dtype=self.vae._model_dtype)
+                ).clamp_(-1.0, 1.0)[0]
+            if int(_kept_run.shape[1]) < _bridge_frames:
+                raise latent_branch_head.BranchRefusal(
+                    f"[WanGP][H3] The kept run holds {int(_kept_run.shape[1])} frame(s), fewer than the pixel-rule bridge ({_bridge_frames}); the branch cannot build its encoded head.")
+            _head_pixels = _kept_run[:, -_bridge_frames:].float()
+            _encoded_head = self._encode_video(_head_pixels, keep_all_latents=False)
+            if (_encoded_head.dim() != 4
+                    or int(_encoded_head.shape[0]) != 24
+                    or int(_encoded_head.shape[1]) != int(branch_prefix.shape[1])):
+                raise latent_branch_head.BranchRefusal(
+                    f"[WanGP][H3] The pixel-rule head encode produced {tuple(int(u) for u in _encoded_head.shape)} where the plan froze {int(branch_prefix.shape[1])} latent(s) of 24 channels.")
+            branch_prefix = _encoded_head.detach().to(dtype=torch.float32, device="cpu")
+            print(f"[WanGP][H3] Latent branch: the kept region's {_bridge_frames} bridge frames were decoded and re-encoded into the {int(branch_prefix.shape[1])} frozen head latents on the 5/17 grid; the assembly drops the bridge.")
         # The disabled experiment aligns target overlap with the previous VAE grid (5 + 17n).
         # Retain support for legacy 1 + 17n prefixes when encoding an external continuation.
         overlap_offset = 0 if self.remake_mode else 5 if H3_CONTROL_LATENT_CONTINUATION and self.transformer.control_layers and int(_prefix_frames_count or 0) % 17 == 5 else 1
-        if branch_case == "A":
+        _frozen_pixel_b = branch_case == "B" and _pixel_rule
+        if branch_case == "A" or _frozen_pixel_b:
             if image_start is not None:
                 print("[WanGP][H3] The latent branch prefix owns the window's first frame; the start image is ignored.")
                 image_start = None
@@ -1619,16 +1653,20 @@ class MiniMaxH3Pipeline:
         branch_head_latents = 0
         branch_video_prefix = None
         branch_video_prefix_full = None
-        if branch_case == "A":
-            # Latent Branch (Phase 3) Case A: the head of the tensor is the
-            # sidecar's kept latents verbatim. They stay frozen at t=1.0
-            # (the "head" target-condition anchor) and the solver re-freezes
-            # them at every step; only the new tail is denoised. The two-phase
-            # phase-1 stage (LTX2-style) works on the half-resolution canvas,
-            # so it takes the bilinear half-resolution form of the kept
-            # latents; the exact full-resolution form is restored after the
-            # latent upscaler and is what the phase-2 stage (and the final
-            # re-freeze) use.
+        if branch_case == "A" or _frozen_pixel_b:
+            # Latent Branch (Phase 3): the head of the tensor is the frozen
+            # prefix. For the full freeze it is the kept latents verbatim; for
+            # the H3 pixel rule it is the re-encoded bridge (N = 2+5k latents)
+            # whose O = 5+17k decoded frames are dropped by the assembly. The
+            # head stays frozen at t=1.0 (the "head" target-condition anchor)
+            # and the solver re-freezes it at every step; only the new tail is
+            # denoised. For a Case B pixel-rule window this is still a fresh
+            # window: the explicit cut marker chose it, not the prefix's
+            # decoded length. The two-phase phase-1 stage (LTX2-style) works on
+            # the half-resolution canvas, so it takes the bilinear
+            # half-resolution form of the prefix; the exact full-resolution
+            # form is restored after the latent upscaler and is what the
+            # phase-2 stage (and the final re-freeze) use.
             branch_head_latents = branch_prefix.shape[1]
             branch_video_prefix_full = branch_prefix.to(device=self.device, dtype=video.dtype)
             branch_video_prefix = branch_video_prefix_full if not two_phase else _halve_video_latents(branch_prefix, latent_h, latent_w).to(device=self.device, dtype=video.dtype)
@@ -1676,11 +1714,12 @@ class MiniMaxH3Pipeline:
             audio[..., :target_audio_condition_latents].copy_(target_audio_condition[..., :target_audio_condition_latents].to(audio))
         target_audio_condition = None
         branch_audio_prefix = None
-        if branch_case == "A" and branch_audio is not None:
-            # Latent Branch (Phase 3) Case A: the head of the audio tensor is
-            # the sidecar's kept audio latents. The existing
-            # target_audio_condition_latents mechanism keeps the solver off
-            # them (it only steps the audio tail).
+        if (branch_case == "A" or _frozen_pixel_b) and branch_audio is not None and branch_video_prefix is not None:
+            # Latent Branch (Phase 3): the head of the audio tensor is the
+            # sidecar's frozen audio bridge (pixel rule) or kept audio run
+            # (full freeze). The existing target_audio_condition_latents
+            # mechanism keeps the solver off them (it only steps the audio
+            # tail); the assembly drops the bridge's audio at the same join.
             branch_audio_prefix = branch_audio["batched"].to(device=self.device, dtype=audio.dtype)
             target_audio_condition_latents = min(audio_t, int(branch_audio_prefix.shape[-1]))
             if target_audio_condition_latents:
@@ -1691,7 +1730,7 @@ class MiniMaxH3Pipeline:
                    "fps": fps, "audio_time_offset": audio_time_offset, "target_audio_condition_latents": target_audio_condition_latents,
                    "target_video_condition_frames": target_video_condition_frames,
                    "attention_sparsity": float(attention_sparsity), "hyperflow_lora": (hyperflow_lora, hyperflow_lora_1) if hyperflow_lora_1 else None}
-        if branch_case == "A":
+        if branch_case == "A" or _frozen_pixel_b:
             payload["target_video_condition_anchor"] = "head"
         if control_rows is not None:
             payload.update(control_rows=control_rows, control_scale=float(context_scale[0]), control_anchor_frames=control_anchor_frames)
@@ -2408,7 +2447,7 @@ class MiniMaxH3Pipeline:
                 sampling_steps=int(sampling_steps),
                 denoising_strength=float(denoising_strength),
                 loras_selected=loras_selected,
-                anchor_head=branch_case == "B",
+                anchor_head=branch_case == "B" and not _pixel_rule,
                 kwargs=kwargs)
 
         if set_progress_status is not None:

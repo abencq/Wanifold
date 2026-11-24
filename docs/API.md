@@ -11,6 +11,8 @@ This same API can be used directly from a WanGP Plugin and uses WanGP Web Queue 
 ## Quick Start
 
 The WanGP API consumes mostly *WanGP Settings*. In order to get the format of the settings, just launch the Web interface of WanGP, pick the model you want to use and fill the UI with settings you want to use, then click the *Export Settings* button at the bottom.
+For a *From WanGP latent file* branch, include `branch_from_latent` and its branch inputs in the settings. `branch_head_mode` is optional: omit it to use the selected model's default, or set either `pixel_rule` (rebuild overlap) or `full_freeze` (keep pre-cut latents exact) where the model supports it. An explicit mode the model does not support is rejected at queue validation and job start, never converted. The UI filters the choices by the selected model; exported settings carry the chosen value.
+
 
 ```python
 from pathlib import Path

@@ -42,9 +42,10 @@ class UiContext:
     """The ``wgp.py`` state the branch-form callbacks read (injected).
 
     The callables are ``wgp`` module functions: the model lookups, the two
-    *Location*-dependent visibility helpers and the video picker's label
-    info helper (``video_input_label_with_info`` stays in ``wgp.py`` — it
-    is shared with the non-latent label refreshes).
+    *Location*-dependent visibility helpers, the video picker's label info
+    helper (``video_input_label_with_info`` stays in ``wgp.py`` — it is shared
+    with the non-latent label refreshes), and ``get_outpainting_dims`` for the
+    H3 selector note.
     """
     get_model_def: Callable
     get_state_model_type: Callable
@@ -52,6 +53,7 @@ class UiContext:
     end_frames_option_visible: Callable
     input_video_strength_visible: Callable
     video_input_label_with_info: Callable
+    get_outpainting_dims: Callable
 
 
 class BranchUi:
@@ -113,6 +115,61 @@ class BranchUi:
             branch_fit_update = gr.update(visible = False)
             branch_file_update = gr.update(visible = False, label = BRANCH_LATENT_FILE_LABEL)
         return image_prompt_type, gr.update(visible = "S" in image_prompt_type ), gr.update(visible = end_visible and ("E" in image_prompt_type) ), gr.update(visible = "V" in image_prompt_type, label = self._ctx.video_input_label_with_info(video_base, video_source)) , gr.update(visible = input_strength_visible), gr.update(visible = any_video_source), branch_checkbox_update, branch_fit_update, branch_file_update, gr.update(visible = end_visible)
+    def refresh_branch_head_mode(self, state, image_prompt_type, branch_from_latent, branch_head_mode,
+                                 guidance_phases=1, video_prompt_type="", audio_prompt_type="",
+                                 denoising_strength=1.0, video_guide_outpainting="",
+                                 video_guide_outpainting_ratio=""):
+        """Refresh the model-filtered branch-head selector and its persistent note.
+
+        The selector exists only for a carried-prefix family and the Continue
+        locations. It is hidden for a no-prefix family (the branch still runs by
+        re-compression). Single-mode families lock the dropdown; a stale value
+        from another model is normalized to this model's default, never carried
+        into an unsupported mode. H3 blocker modes are shown in the note before
+        the job starts; they do not refuse the job.
+        """
+        model_type = self._ctx.get_state_model_type(state)
+        base_model_type = self._ctx.get_base_model_type(model_type)
+        model_def = self._ctx.get_model_def(model_type)
+        modes = latent_jobs.branch_head_modes(base_model_type, model_def)
+        visible = (
+            len(modes) > 0
+            and len(filter_letters(str(image_prompt_type or ""), "VL")) > 0
+            and bool(branch_from_latent)
+            and latent_jobs._is_all_latent_family(self._jobs, base_model_type, model_def)
+        )
+        if not modes:
+            return (
+                gr.update(visible=False),
+                gr.update(visible=False, choices=[], value=None, interactive=False),
+                gr.update(visible=False, value=""),
+            )
+        mode = str(branch_head_mode or "").strip()
+        if mode not in modes:
+            mode = latent_jobs.default_branch_head_mode(base_model_type, model_def)
+        outpainting_dims = self._ctx.get_outpainting_dims(
+            video_guide_outpainting, video_guide_outpainting_ratio)
+        blockers = latent_jobs.h3_branch_blockers(
+            base_model_type, model_def,
+            guidance_phases=guidance_phases,
+            video_prompt_type=video_prompt_type,
+            audio_prompt_type=audio_prompt_type,
+            denoising_strength=denoising_strength,
+            outpainting_dims=outpainting_dims,
+        )
+        note = latent_jobs.branch_head_mode_note(base_model_type, model_def, mode, blockers)
+        return (
+            gr.update(visible=visible),
+            gr.update(
+                visible=visible,
+                choices=latent_jobs.branch_head_mode_choices(base_model_type, model_def),
+                value=mode,
+                interactive=len(modes) > 1,
+            ),
+            gr.update(visible=visible, value=note),
+        )
+
+
 
     def _branch_video_label_base(self, state, video_value):
         """The video picker's label base in the *From latent* mode: the
@@ -221,7 +278,7 @@ class BranchUi:
         return new_keep, new_prompt, new_seed
 
 
-    def refresh_branch_from_latent(self, state, image_prompt_type, image_prompt_type_radio, video_source, branch_from_latent, keep_frames_video_source, branch_fit_latent, prompt, seed, branch_latent_file):
+    def refresh_branch_from_latent(self, state, image_prompt_type, image_prompt_type_radio, video_source, branch_from_latent, keep_frames_video_source, branch_fit_latent, prompt, seed, branch_latent_file, branch_head_mode=None):
         """The *From latent* checkbox / video-picker change handler: validates
         the branch job (latent file present / same model family / branch point
         in range), pre-fills the prompt and seed from the latent file (only
@@ -297,7 +354,7 @@ class BranchUi:
         # queue reference, so the mirror and the note stay off — the
         # job-start log reports the resolved pair instead.
         _v_mode = "V" in str(image_prompt_type or "")
-        new_keep, new_prompt, new_seed = self._branch_success_updates(info, keep_frames_video_source, branch_fit_latent, prompt, seed, no_companion=not bool(info.get("video_present")), advisory=latent_jobs._branch_prefix_advisory(self._jobs, model_type), state=state, selected_video=info.get("video", "") if (_v_mode and len(_fsrc) == 0) else "")
+        new_keep, new_prompt, new_seed = self._branch_success_updates(info, keep_frames_video_source, branch_fit_latent, prompt, seed, no_companion=not bool(info.get("video_present")), advisory=latent_jobs._branch_prefix_advisory(self._jobs, model_type, head_mode=branch_head_mode), state=state, selected_video=info.get("video", "") if (_v_mode and len(_fsrc) == 0) else "")
         # Re-assert the picker's value alongside the label (once per value per
         # session): the value update may originate in the latent-file handler,
         # and when it is lost in client-side event processing this retrigger
@@ -369,7 +426,7 @@ class BranchUi:
         return keep_frames_video_source
 
 
-    def refresh_branch_from_latent_file(self, state, image_prompt_type, branch_latent_file, video_source, branch_from_latent, keep_frames_video_source, branch_fit_latent, prompt, seed):
+    def refresh_branch_from_latent_file(self, state, image_prompt_type, branch_latent_file, video_source, branch_from_latent, keep_frames_video_source, branch_fit_latent, prompt, seed, branch_head_mode=None):
         """The latent-file picker's change handler: the file is the primary
         input of the *From latent* mode, so with the mode on and a file picked
         this validates the branch from the file alone (the same validation as
@@ -470,7 +527,7 @@ class BranchUi:
             # is on, so the video picker stays labelled as the (optional)
             # companion video whatever the file picker holds.
             video_update = gr.update(label = self._ctx.video_input_label_with_info(self._branch_video_label_base(state, video_source), video_source))
-        new_keep, new_prompt, new_seed = self._branch_success_updates(info, keep_frames_video_source, branch_fit_latent, prompt, seed, no_companion=len(found) == 0, advisory=latent_jobs._branch_prefix_advisory(self._jobs, model_type), state=state)
+        new_keep, new_prompt, new_seed = self._branch_success_updates(info, keep_frames_video_source, branch_fit_latent, prompt, seed, no_companion=len(found) == 0, advisory=latent_jobs._branch_prefix_advisory(self._jobs, model_type, head_mode=branch_head_mode), state=state)
         return video_update, gr.update(label = BRANCH_FRAMES_VIDEO_SOURCE_LABEL, value = new_keep), gr.update(visible = True), new_prompt, new_seed, gr.update(label = self.latent_file_label_with_info(self._branch_latent_label_base(state, branch_latent_file), info.get("entry")))
 
     def latent_file_label_with_info(self, base_label, entry):

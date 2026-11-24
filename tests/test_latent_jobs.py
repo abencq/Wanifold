@@ -31,9 +31,21 @@ from shared.utils import latent_io, latent_jobs
 APP_VERSION = "17.17"
 WAN = "wan_14_14B"
 LTX2 = "ltx2_22B"
+H3 = "minimax_h3_fl2va"
+H3_CHANNELS = 24
+H3_LATENTS = 37      # the 124-frame H3 window: 2 + 5*7 latents
+H3_FRAMES = 124
+H3_VAE = "MiniMax_H3_VAE.safetensors"
+H3_VAE_SHA = "h3-vae-sha"
+H3_REF2VA = "minimax_h3_ref2va"
+H3_REF2VA_DEF = {"architecture": H3_REF2VA, "branch_pixel_rule": "encoded_head",
+                 "reference_image_enabled": True}
+LONGCAT_AVATAR = "longcat_avatar"
+LONGCAT_AVATAR_DEF = {"architecture": LONGCAT_AVATAR, "branch_pixel_rule": "guide_pixels",
+                      "reference_image_enabled": True}
 
 
-def stub_ctx(tmp_path, arch="t2v", handlers=None, settings=None):
+def stub_ctx(tmp_path, arch="t2v", handlers=None, settings=None, model_def=None):
     """A JobContext with dummy registry lookups (the engine's family and
     bookkeeping paths never touch the real model catalog)."""
     return latent_jobs.JobContext(
@@ -41,7 +53,7 @@ def stub_ctx(tmp_path, arch="t2v", handlers=None, settings=None):
         lock=threading.Lock(), primary_settings=settings or {},
         model_types_handlers=handlers or {},
         transformer_quantization="", text_encoder_quantization="",
-        get_model_def=lambda model_type: {"architecture": arch},
+        get_model_def=lambda model_type: model_def if model_def is not None else {"architecture": arch},
         get_model_record=lambda *args, **kwargs: "Latent Decode",
         get_model_config_groups=lambda *args, **kwargs: None,
         get_base_model_type=lambda model_type: model_type,
@@ -501,6 +513,96 @@ def test_conditioning_gate_refuses_aligned_to_source_start(tmp_path):
     error = latent_jobs._branch_conditioning_conflict(
         ctx, LTX2, inputs, branch_info={"branch": {"kept_frames": 17}})
     assert "Aligned to the beginning of the Source Video" in error
+
+
+def test_conditioning_gate_accepts_h3_ref2va_reference_images(tmp_path):
+    # H3 Ref2VA carries reference images on its new segment through the model-side
+    # reference rows; the branch does not need to fall back to the full freeze.
+    ctx = stub_ctx(tmp_path, model_def=H3_REF2VA_DEF)
+    inputs = dict(_task_inputs("unused.pt"), image_refs=[object()])
+    error = latent_jobs._branch_conditioning_conflict(
+        ctx, H3_REF2VA, inputs, branch_info={"branch": {"kept_frames": 17}})
+    assert error == ""
+
+
+def test_conditioning_gate_refuses_h3_reference_images_on_fl2va(tmp_path):
+    ctx = stub_ctx(tmp_path, model_def={"architecture": H3, "branch_pixel_rule": "encoded_head",
+                                        "reference_image_enabled": False})
+    inputs = dict(_task_inputs("unused.pt"), image_refs=[object()])
+    error = latent_jobs._branch_conditioning_conflict(
+        ctx, H3, inputs, branch_info={"branch": {"kept_frames": 17}})
+    assert "requires a Ref2VA branch" in error
+
+
+def test_conditioning_gate_refuses_h3_control_video(tmp_path):
+    ctx = stub_ctx(tmp_path, model_def=H3_REF2VA_DEF)
+    inputs = dict(_task_inputs("unused.pt"), video_guide="control.mp4")
+    error = latent_jobs._branch_conditioning_conflict(
+        ctx, H3_REF2VA, inputs, branch_info={"branch": {"kept_frames": 17}})
+    assert "Control Video is not carried by a MiniMax H3 branch" in error
+
+
+def test_conditioning_gate_refuses_h3_mask(tmp_path):
+    ctx = stub_ctx(tmp_path, model_def=H3_REF2VA_DEF)
+    inputs = dict(_task_inputs("unused.pt"), video_mask=object())
+    error = latent_jobs._branch_conditioning_conflict(
+        ctx, H3_REF2VA, inputs, branch_info={"branch": {"kept_frames": 17}})
+    assert "not carried by a MiniMax H3 branch" in error
+
+
+def test_conditioning_gate_refuses_h3_audio_refinement(tmp_path):
+    ctx = stub_ctx(tmp_path, model_def=H3_REF2VA_DEF)
+    inputs = dict(_task_inputs("unused.pt"), image_refs=[object()],
+                  custom_settings={"audio_refinement": "half"})
+    error = latent_jobs._branch_conditioning_conflict(
+        ctx, H3_REF2VA, inputs, branch_info={"branch": {"kept_frames": 17}})
+    assert "audio refinement" in error.lower()
+
+
+def test_conditioning_gate_accepts_longcat_avatar_reference_image(tmp_path):
+    # Avatar's one identity image is carried through the separate ref-latent path;
+    # the branch keeps the selected head mode instead of being forced to full freeze.
+    ctx = stub_ctx(tmp_path, model_def=LONGCAT_AVATAR_DEF)
+    inputs = dict(_task_inputs("unused.pt"), image_refs=[object()])
+    error = latent_jobs._branch_conditioning_conflict(
+        ctx, LONGCAT_AVATAR, inputs, branch_info={"branch": {"kept_frames": 17}})
+    assert error == ""
+
+
+def test_conditioning_gate_refuses_longcat_avatar_control_video(tmp_path):
+    ctx = stub_ctx(tmp_path, model_def=LONGCAT_AVATAR_DEF)
+    inputs = dict(_task_inputs("unused.pt"), video_guide="control.mp4")
+    error = latent_jobs._branch_conditioning_conflict(
+        ctx, LONGCAT_AVATAR, inputs, branch_info={"branch": {"kept_frames": 17}})
+    assert "Control Video and masks are not carried" in error
+
+
+def test_conditioning_gate_refuses_longcat_avatar_mask(tmp_path):
+    ctx = stub_ctx(tmp_path, model_def=LONGCAT_AVATAR_DEF)
+    inputs = dict(_task_inputs("unused.pt"), video_mask=object())
+    error = latent_jobs._branch_conditioning_conflict(
+        ctx, LONGCAT_AVATAR, inputs, branch_info={"branch": {"kept_frames": 17}})
+    assert "only its identity reference image is carried" in error
+
+
+def test_conditioning_gate_refuses_longcat_avatar_multiple_reference_images(tmp_path):
+    ctx = stub_ctx(tmp_path, model_def=LONGCAT_AVATAR_DEF)
+    inputs = dict(_task_inputs("unused.pt"), image_refs=[object(), object()])
+    error = latent_jobs._branch_conditioning_conflict(
+        ctx, LONGCAT_AVATAR, inputs, branch_info={"branch": {"kept_frames": 17}})
+    assert "one identity reference image" in error
+
+
+def test_conditioning_full_freeze_is_ltx2_only(tmp_path):
+    inputs = dict(_task_inputs("unused.pt"), image_refs=[object()])
+    assert latent_jobs.branch_conditioning_requires_full_freeze(
+        LTX2, {"architecture": "ltx2_22B"}, inputs)
+    assert not latent_jobs.branch_conditioning_requires_full_freeze(
+        H3_REF2VA, H3_REF2VA_DEF, inputs)
+    assert not latent_jobs.branch_conditioning_requires_full_freeze(
+        LONGCAT_AVATAR, LONGCAT_AVATAR_DEF, inputs)
+    assert not latent_jobs.branch_conditioning_requires_full_freeze(
+        LTX2, {"architecture": "ltx2_22B"}, dict(inputs, image_refs=None))
 
 
 def test_validate_task_refuses_heavy_conditioning_model(tmp_path):
@@ -971,6 +1073,84 @@ def _ltx2_audio_payload(t_k=251):
         seed=7, prompt="window 1", denoising_strength=1.0, steps=40,
         total_windows=1, vocoder_file="", mel_bins=16)
 
+def _h3_latents(t=H3_LATENTS, seed=0):
+    gen = torch.Generator().manual_seed(seed)
+    return torch.randn(H3_CHANNELS, t, 16, 16, generator=gen, dtype=torch.float16)
+
+
+def _h3_entry(window_latents, head_trims=(), tail_trims=(), fps=24.0):
+    """One all-latent MiniMax H3 window (or more) as a format-tagged sidecar."""
+    windows = []
+    for i, lat in enumerate(window_latents):
+        frame_count = latent_io.h3_video_latent_pixel_frames(int(lat.shape[1]))
+        windows.append({
+            "latents": lat,
+            "prompt": f"window {i + 1}",
+            "seed": 7,
+            "steps": 30,
+            "denoising_strength": 1.0,
+            "head_trim": int(head_trims[i]) if i < len(head_trims) else 0,
+            "tail_trim": int(tail_trims[i]) if i < len(tail_trims) else 0,
+            "frame_count": frame_count,
+            "h3_history_frames": 0,
+            "h3_target_frames": frame_count,
+        })
+    return latent_io.build_latent_sidecar(
+        [w["latents"] for w in windows], windows,
+        app_version=APP_VERSION, model_type=H3, base_model_type=H3,
+        model_filename="h3.safetensors", loras=(),
+        vae_file=H3_VAE, vae_sha256=H3_VAE_SHA, vae_z_dim=H3_CHANNELS,
+        vae_dtype="bfloat16", width=256, height=256, fps=fps,
+        latent_stride=0, frame_offset=0, is_hdr=False)
+
+
+def _h3_entry_block(latents, frames=H3_FRAMES, target=None, seed=7, prompt="window 1"):
+    """One MiniMax H3 window's latent payload (the model's saved pre-decode run)."""
+    if target is None:
+        target = frames
+    return latent_io.build_latent_payload(
+        latents, app_version=APP_VERSION, model_type=H3, base_model_type=H3,
+        model_filename="h3.safetensors", vae_file=H3_VAE, vae_sha256=H3_VAE_SHA,
+        vae_z_dim=H3_CHANNELS, vae_dtype="bfloat16", frames=frames, fps=24.0,
+        seed=seed, prompt=prompt, denoising_strength=1.0, steps=30,
+        latent_stride=0, frame_offset=0,
+        h3_history_frames=0, h3_target_frames=target)
+
+
+def _h3_audio_payload(t_k=207):
+    """The tagged MiniMax H3 audio payload over the 124-frame 24 fps window:
+    the flat [64, t] stereo latent with 32 kHz samples."""
+    samples = int(round(H3_FRAMES / 24.0 * 32000))
+    return latent_io.build_audio_latent_payload(
+        [torch.randn(64, int(t_k), dtype=torch.float16)],
+        [{"window_no": 1, "start_sample": 0, "samples": samples}],
+        app_version=APP_VERSION, model_type=H3, base_model_type=H3,
+        model_filename="h3.safetensors", loras=(),
+        audio_vae_file="MiniMax_H3_Audio_VAE.safetensors",
+        audio_vae_sha256="h3-audio-sha", audio_vae_dtype="bfloat16",
+        sample_rate=32000, channels=2, samples=samples,
+        seed=7, prompt="window 1", denoising_strength=1.0, steps=30,
+        total_windows=1)
+
+
+def _h3_audio_entry(t_k=207):
+    return latent_io.audio_latent_payload(_h3_audio_payload(t_k))
+
+
+def _h3_branch(sidecar_obj, frame, video_length=H3_FRAMES, *,
+               head_mode="pixel_rule", reuse_frames=18, audio_entry=None):
+    """The ``_prepare_branch_prefix`` run for a MiniMax H3 branch at ``frame``."""
+    entry = latent_io.latent_payload(sidecar_obj)
+    branch = latent_io.branch_point_for_frame(entry, frame)
+    assert branch is not None
+    carried = latent_io.carry_over_latent_windows(sidecar_obj, branch)
+    prefix, error = latent_jobs._prepare_branch_prefix(
+        entry, branch, carried, base_model_type=H3,
+        video_length=int(video_length), reuse_frames=reuse_frames,
+        audio_entry=audio_entry, model_def={"architecture": H3, "branch_pixel_rule": "encoded_head"},
+        head_mode=head_mode)
+    return prefix, branch, error
+
 
 def _ltx2_audio_entry(t_k=251):
     """That payload's audio entry, unwrapped as
@@ -1005,6 +1185,160 @@ def _ltx2_plan(sidecar_obj, branch, requested, *, head_mode="pixel_rule", reuse_
         latent_io.latent_payload(sidecar_obj), branch, requested,
         stride=8, offset=1, head_mode=head_mode, overlap_frames=reuse_frames)
 
+
+def test_h3_pixel_rule_mid_cut_plan_and_prefix(tmp_path):
+    # The H3 pixel rule slices the kept run's tail on the 2+5k grid:
+    # kept latents 0..11 (39 frames), tail N=7 (latents 5..11), bridge
+    # O=h3(7)=22 frames. The encoded head is frozen and the assembly drops
+    # the 22-frame bridge. The first window is the 124-frame H3 minimum.
+    sidecar = _h3_entry([_h3_latents()])
+    entry = latent_io.latent_payload(sidecar)
+    branch = latent_io.branch_point_for_frame(entry, 41)
+    assert branch is not None
+    assert branch["latent_index"] == 12 and branch["kept_frames"] == 39
+    plan = latent_io.h3_pixel_branch_head_plan(
+        entry, branch, H3_FRAMES, overlap_frames=18)
+    assert plan["case"] == "A" and not plan["cut_at_window_end"]
+    assert plan["prefix_latents"] == 12
+    assert plan["head_prefix_latents"] == plan["overlap_latents"] == 7
+    assert plan["overlap_decoded"] == plan["assembly_overlap"] == plan["guide_frames"] == 22
+    assert (plan["frame_num"], plan["new_frames"], plan["tail_trim_new"]) == (124, 85, 17)
+    assert plan["shared_cut_frame"] == 0
+    # The shared planner dispatches H3 pixel_rule to the same piecewise plan.
+    shared = latent_io.branch_head_window(
+        entry, branch, H3_FRAMES, head_mode="pixel_rule", overlap_frames=18)
+    assert shared["head_mode"] == "pixel_rule" and shared["case"] == "A"
+    assert shared["head_prefix_latents"] == 7 and shared["overlap_decoded"] == 22
+
+    prefix, branch, error = _h3_branch(sidecar, 41)
+    assert error == "" and prefix is not None
+    assert prefix["head_mode"] == "pixel_rule" and prefix["prefix_source"] == "tail"
+    assert int(prefix["prefix_latents"].shape[1]) == prefix["head_prefix_latents"] == 7
+    assert (prefix["assembly_overlap"], prefix["guide_frames"],
+            prefix["overlap_decoded"]) == (22, 22, 22)
+    assert (prefix["head_frame_num"], prefix["head_output"], prefix["head_trim_new"]) == (124, 85, 17)
+    assert prefix["kept_frames"] == 39 and prefix["cut_at_window_end"] is False
+    assert prefix["audio_bridge_latents"] == 0
+    source = latent_io.payload_latents(entry)
+    assert torch.equal(prefix["prefix_latents"].float(), source[:, 5:12].float())
+
+
+def test_h3_pixel_rule_window_end_plan_and_prefix(tmp_path):
+    # A cut at the H3 window's committed end is the explicit fresh-window
+    # Case B path: one frame of the request stands on the cut, so 124 new
+    # frames deliver 123 after the kept run. N=7, O=22, head window 158.
+    sidecar = _h3_entry([_h3_latents()])
+    entry = latent_io.latent_payload(sidecar)
+    branch = latent_io.branch_point_for_frame(entry, H3_FRAMES)
+    assert branch is not None
+    assert branch["latent_index"] == H3_LATENTS and branch["kept_frames"] == H3_FRAMES
+    plan = latent_io.h3_pixel_branch_head_plan(
+        entry, branch, H3_FRAMES, overlap_frames=18)
+    assert plan["case"] == "B" and plan["cut_at_window_end"] is True
+    assert plan["prefix_latents"] == H3_LATENTS
+    assert plan["head_prefix_latents"] == 7 and plan["overlap_decoded"] == 22
+    assert (plan["head_frame_num"], plan["head_output"], plan["head_trim_new"]) == (158, 123, 13)
+    assert plan["shared_cut_frame"] == 1
+    assert plan["anchor_head"] is False
+
+    prefix, branch, error = _h3_branch(sidecar, H3_FRAMES)
+    assert error == "" and prefix is not None
+    assert prefix["head_mode"] == "pixel_rule"
+    assert prefix["cut_at_window_end"] is True and prefix["anchor_head"] is False
+    assert prefix["shared_cut_frame"] == 1
+    assert int(prefix["prefix_latents"].shape[1]) == prefix["head_prefix_latents"] == 7
+    assert (prefix["head_frame_num"], prefix["head_output"], prefix["head_trim_new"]) == (158, 123, 13)
+    assert (prefix["assembly_overlap"], prefix["guide_frames"], prefix["overlap_decoded"]) == (22, 22, 22)
+    source = latent_io.payload_latents(entry)
+    assert torch.equal(prefix["prefix_latents"].float(), source[:, -7:].float())
+
+
+def test_h3_pixel_rule_audio_bridge(tmp_path):
+    # H3's audio splice gets the same bridge_frames parameter as the linear
+    # pixel-rule families: the frozen audio is the bridge under the cut, not
+    # the whole kept soundtrack.
+    sidecar = _h3_entry([_h3_latents()])
+    audio_entry = _h3_audio_entry()
+    file_obj = dict(sidecar)
+    file_obj.update(_h3_audio_payload())
+    entry = latent_io.latent_payload(file_obj)
+    branch = latent_io.branch_point_for_frame(entry, 41)
+    assert branch is not None
+    prefix, branch, error = _h3_branch(file_obj, 41, audio_entry=audio_entry)
+    assert error == "" and prefix is not None
+    audio_prefix = prefix.get("prefix_audio_latents")
+    assert isinstance(audio_prefix, dict)
+    assert audio_prefix["batched"].shape == (1, 32, 2, 37)
+    assert prefix["audio_bridge_latents"] == 37
+    direct = latent_io.h3_branch_audio_prefix_latents(
+        audio_entry, entry, branch, bridge_frames=22)
+    assert direct is not None and direct["batched"].shape == (1, 32, 2, 37)
+    assert torch.equal(audio_prefix["batched"].float(), direct["batched"].float())
+
+def test_h3_pixel_rule_sidecar_mid_cut_metadata(tmp_path):
+    # The branch head block records pixel_rule, the bridge N=7 / O=22, and
+    # the assembly drops the bridge; the source kept region is committed by
+    # the cut block, so the sidecar reassembles the 124-frame written video.
+    source_sidecar = _h3_entry([_h3_latents()])
+    prefix, branch, error = _h3_branch(source_sidecar, 41)
+    assert error == "" and prefix is not None
+    source = latent_io.payload_latents(latent_io.latent_payload(source_sidecar))
+    head_latents = torch.cat([_h3_latents(7, seed=99), _h3_latents(30, seed=98)], dim=1)
+    rec = latent_jobs.LatentWindowRecorder(
+        stub_ctx(tmp_path), model_def={"architecture": H3, "branch_pixel_rule": "encoded_head"},
+        model_type=H3, base_model_type=H3,
+        branch_prefix=prefix,
+        branch_cut_video_block=latent_io.branch_cut_window_block(source_sidecar, branch))
+    media = str(tmp_path / "h3mid.mp4")
+    rec.on_window(_h3_entry_block(head_latents, frames=124, target=124), {}, media, 1,
+                  **window_args(sliding_window=True, source_video_overlap_frames_count=22,
+                                automatic_trim_last_frames=17, written_frame_count=124))
+    entry = latent_io.load_latent_file(latent_io.latent_sidecar_path(media))[latent_io.LATENT_FORMAT_ID]
+    specs = latent_io.entry_window_specs(entry)
+    assert len(specs) == 2
+    assert latent_io.sidecar_total_frames(entry) == 124
+    assert entry.get("length_verified") is not False
+    cut_block, head_block = entry["windows"]
+    assert cut_block["tail_trim"] == 0
+    assert cut_block["h3_target_frames"] == 39  # the cut ends the kept region
+    assert head_block["head_trim"] == 22        # the O bridge
+    assert head_block["tail_trim"] == 17
+    assert head_block["branch_head_mode"] == "pixel_rule"
+    assert head_block["overlap_latents"] == 7 and head_block["overlap_decoded"] == 22
+    assert entry.get("branch_head_mode") == "pixel_rule"
+    assert source.shape[1] == 37
+
+
+def test_h3_pixel_rule_sidecar_window_end_metadata(tmp_path):
+    # A window-end pixel-rule branch is the explicit Case B block: the cut
+    # block is the full source window, the head block commits 123 new frames
+    # after dropping the 22-frame bridge, and the total is 247 frames.
+    source_sidecar = _h3_entry([_h3_latents()])
+    prefix, branch, error = _h3_branch(source_sidecar, H3_FRAMES, video_length=H3_FRAMES)
+    assert error == "" and prefix is not None
+    head_latents = torch.cat([_h3_latents(7, seed=99), _h3_latents(40, seed=98)], dim=1)
+    rec = latent_jobs.LatentWindowRecorder(
+        stub_ctx(tmp_path), model_def={"architecture": H3, "branch_pixel_rule": "encoded_head"},
+        model_type=H3, base_model_type=H3,
+        branch_prefix=prefix,
+        branch_cut_video_block=latent_io.branch_cut_window_block(source_sidecar, branch))
+    media = str(tmp_path / "h3end.mp4")
+    rec.on_window(_h3_entry_block(head_latents, frames=158, target=158), {}, media, 1,
+                  **window_args(sliding_window=True, source_video_overlap_frames_count=22,
+                                automatic_trim_last_frames=13, written_frame_count=247))
+    entry = latent_io.load_latent_file(latent_io.latent_sidecar_path(media))[latent_io.LATENT_FORMAT_ID]
+    specs = latent_io.entry_window_specs(entry)
+    assert len(specs) == 2
+    assert latent_io.sidecar_total_frames(entry) == 247
+    assert entry.get("length_verified") is not False
+    cut_block, head_block = entry["windows"]
+    assert cut_block["tail_trim"] == 0
+    assert head_block["head_trim"] == 22
+    assert head_block["tail_trim"] == 13
+    assert head_block["branch_head_mode"] == "pixel_rule"
+    assert head_block["overlap_latents"] == 7 and head_block["overlap_decoded"] == 22
+    assert entry.get("branch_head_mode") == "pixel_rule"
+    assert head_block["h3_target_frames"] == 158
 
 def test_pixel_rule_f241_end_cut_shape():
     # 9.1-1: the 241 -> 481 job. N = 1 + ceil((17 - 1) / 8) = 3 tail
@@ -1336,17 +1670,51 @@ def test_branch_log_lines_stay_quiet_and_unnested(tmp_path, capsys):
                 depth -= 1
                 assert depth >= 0, line
         assert depth == 0, line
-    # The full freeze does carry the kept latents unchanged, and says so.
+    # LTX2 has no full-freeze path: a legacy full_freeze request still plans the
+    # prefix, but the engine decodes it into the guide and the log says so.
     full, _full_branch, full_error = _ltx2_branch(sidecar, 241, video_length=240,
                                                   head_mode="full_freeze")
     assert full_error == "" and full is not None
     capsys.readouterr()
-    out_full = plan_case(stub_ctx(tmp_path), branch_latent_info=_ltx2_info(entry),
+    out_full = plan_case(stub_ctx(tmp_path), base_model_type=LTX2,
+                         branch_latent_info=_ltx2_info(entry),
                          branch_prefix=full, branch_carried={}, video_length=240,
                          current_video_length=240, default_windows_template=sized)
     assert out_full["branch_prefix"] is not None
     logged = capsys.readouterr().out
-    assert "keep the values of the source latent file unchanged" in logged
+    assert "LTX2 has no full-freeze path" in logged
+    assert "keep the values of the source latent file unchanged" not in logged
+    assert "LTX2 decoded guide, not verbatim" in logged
+
+
+def test_ltx2_full_freeze_advisory(tmp_path):
+    # The selected mode is not silently honored for LTX2: its branch is always
+    # the decoded guide, and the info box says so.
+    ctx = stub_ctx(tmp_path, arch="ltx2_22B")
+    note = latent_jobs._branch_prefix_advisory(ctx, LTX2, head_mode="full_freeze")
+    assert "LTX2 has no full-freeze path" in note
+    assert "decoded" in note and "verbatim" in note
+
+
+def test_h3_pixel_rule_advisory_once_declared(tmp_path):
+    # The shared selector accepts H3's declared re-encoded head shape; the
+    # branch info box names the non-identical handoff rather than the old
+    # fallback to the verbatim freeze.
+    model_def = {"architecture": "minimax_h3_fl2va", "branch_pixel_rule": "encoded_head"}
+    ctx = stub_ctx(tmp_path, arch="minimax_h3_fl2va", model_def=model_def)
+    note = latent_jobs._branch_prefix_advisory(ctx, "minimax_h3_fl2va", head_mode="pixel_rule")
+    assert "re-encodes" in note and "full_freeze" in note
+    assert "no pixel_rule" not in note
+
+
+def test_longcat_avatar_pixel_rule_advisory_once_declared(tmp_path):
+    # Avatar's guide-pixels capability is model-filtered; it is not silently
+    # converted to a full freeze once the model declares the rule.
+    model_def = {"architecture": "longcat_avatar", "branch_pixel_rule": "guide_pixels"}
+    ctx = stub_ctx(tmp_path, arch="longcat_avatar", model_def=model_def)
+    note = latent_jobs._branch_prefix_advisory(ctx, "longcat_avatar", head_mode="pixel_rule")
+    assert "decodes the kept run" in note and "full_freeze" in note
+    assert "no pixel_rule" not in note
 
 
 def test_pixel_rule_keeps_an_audio_job_on_the_rule():
@@ -2257,4 +2625,357 @@ def test_validate_latent_decode_accepts_an_api_latent_source(tmp_path):
     error = latent_jobs.validate_latent_decode(
         inputs, api_options={"latent_source": str(tmp_path / "missing.pt")})
     assert error.startswith("No saved latent companion file")
+
+
+# ---------------------------------------------------------------------------
+# Model-local branch head selector: capability, defaults, validation, notes
+# ---------------------------------------------------------------------------
+
+LTX2_DEF = {"architecture": "ltx2", "branch_pixel_rule": "guide_pixels"}
+WAN_ENCODED_DEF = {"architecture": "t2v", "branch_pixel_rule": "encoded_head"}
+H3_DEF = {"architecture": "minimax_h3_fl2va"}
+H3_RULE_DEF = {"architecture": "minimax_h3_fl2va", "branch_pixel_rule": "encoded_head"}
+AVATAR_RULE_DEF = {"architecture": "longcat_avatar", "branch_pixel_rule": "guide_pixels"}
+
+
+def test_branch_head_modes_are_model_filtered():
+    assert latent_jobs.branch_head_modes("ltx2_22B", LTX2_DEF) == ["pixel_rule"]
+    assert latent_jobs.branch_head_modes("t2v", WAN_ENCODED_DEF) == ["pixel_rule", "full_freeze"]
+    assert latent_jobs.branch_head_modes("longcat_avatar", {}) == ["full_freeze"]
+    assert latent_jobs.branch_head_modes("longcat_avatar", AVATAR_RULE_DEF) == ["pixel_rule", "full_freeze"]
+    assert latent_jobs.branch_head_modes("minimax_h3_fl2va", H3_DEF) == ["full_freeze"]
+    assert latent_jobs.branch_head_modes("minimax_h3_fl2va", H3_RULE_DEF) == ["pixel_rule", "full_freeze"]
+    assert latent_jobs.branch_head_modes("vace_14B", {}) == []
+    assert latent_jobs.default_branch_head_mode("ltx2_22B", LTX2_DEF) == "pixel_rule"
+    assert latent_jobs.default_branch_head_mode("longcat_avatar", {}) == "full_freeze"
+    assert latent_jobs.default_branch_head_mode("longcat_avatar", AVATAR_RULE_DEF) == "pixel_rule"
+    assert latent_jobs.default_branch_head_mode("minimax_h3_fl2va", H3_DEF) == "full_freeze"
+    assert latent_jobs.default_branch_head_mode("minimax_h3_fl2va", H3_RULE_DEF) == "pixel_rule"
+    assert latent_jobs.default_branch_head_mode("vace_14B", {}) is None
+
+
+def test_branch_head_choices_use_intent_labels():
+    assert latent_jobs.branch_head_mode_choices("ltx2_22B", LTX2_DEF) == [
+        ("Rebuild overlap for continuous motion (decoded guide)", "pixel_rule"),
+    ]
+    assert latent_jobs.branch_head_mode_choices("t2v", WAN_ENCODED_DEF) == [
+        ("Rebuild overlap for continuous motion (re-encoded head)", "pixel_rule"),
+        ("Keep pre-cut latents exact (motion restarts at the cut)", "full_freeze"),
+    ]
+    assert latent_jobs.branch_head_mode_choices("minimax_h3_fl2va", H3_DEF) == [
+        ("Keep pre-cut latents exact (motion restarts at the cut)", "full_freeze"),
+    ]
+    assert latent_jobs.branch_head_mode_choices("minimax_h3_fl2va", H3_RULE_DEF) == [
+        ("Rebuild overlap for continuous motion (re-encoded head)", "pixel_rule"),
+        ("Keep pre-cut latents exact (motion restarts at the cut)", "full_freeze"),
+    ]
+    assert latent_jobs.branch_head_mode_choices("longcat_avatar", AVATAR_RULE_DEF) == [
+        ("Rebuild overlap for continuous motion (decoded guide)", "pixel_rule"),
+        ("Keep pre-cut latents exact (motion restarts at the cut)", "full_freeze"),
+    ]
+
+
+def test_branch_head_validation_refuses_unsupported_explicit_modes():
+    assert latent_jobs.validate_branch_head_mode("ltx2_22B", LTX2_DEF, None) == ("pixel_rule", "")
+    resolved, error = latent_jobs.validate_branch_head_mode("ltx2_22B", LTX2_DEF, "full_freeze")
+    assert resolved is None
+    assert "not available for this model" in error
+
+    assert latent_jobs.validate_branch_head_mode("t2v", WAN_ENCODED_DEF, "full_freeze") == ("full_freeze", "")
+    resolved, error = latent_jobs.validate_branch_head_mode("t2v", WAN_ENCODED_DEF, "bogus")
+    assert resolved is None
+    assert "not available for this model" in error
+
+    assert latent_jobs.validate_branch_head_mode(
+        "minimax_h3_fl2va", H3_RULE_DEF, "pixel_rule") == ("pixel_rule", "")
+    assert latent_jobs.validate_branch_head_mode(
+        "minimax_h3_fl2va", H3_RULE_DEF, "full_freeze") == ("full_freeze", "")
+    assert latent_jobs.validate_branch_head_mode(
+        "longcat_avatar", AVATAR_RULE_DEF, "pixel_rule") == ("pixel_rule", "")
+    resolved, error = latent_jobs.validate_branch_head_mode(
+        "minimax_h3_fl2va", H3_DEF, "pixel_rule")
+    assert resolved is None
+    assert "not available for this model" in error
+
+    assert latent_jobs.validate_branch_head_mode("vace_14B", {}, None) == (None, "")
+    resolved, error = latent_jobs.validate_branch_head_mode("vace_14B", {}, "pixel_rule")
+    assert resolved is None
+    assert "no carried-prefix branch head mode" in error
+
+
+def test_branch_head_notes_name_the_mode_and_h3_blockers():
+    ltx_note = latent_jobs.branch_head_mode_note("ltx2_22B", LTX2_DEF, "pixel_rule", [])
+    assert "Only the rebuild mode" in ltx_note
+    assert "no verbatim freeze path" in ltx_note
+
+    h3_note = latent_jobs.branch_head_mode_note(
+        "minimax_h3_fl2va", H3_DEF, "full_freeze", ["PDD"])
+    assert "cannot freeze the carried prefix" in h3_note
+    assert "still runs and rebuilds the pre-cut section" in h3_note
+
+    h3_rule_note = latent_jobs.branch_head_mode_note(
+        "minimax_h3_fl2va", H3_RULE_DEF, "full_freeze", ["PDD"])
+    assert "cannot freeze the carried prefix" in h3_rule_note
+    assert "still runs and rebuilds the pre-cut section" in h3_rule_note
+
+    h3_pixel_note = latent_jobs.branch_head_mode_note(
+        "minimax_h3_fl2va", H3_RULE_DEF, "pixel_rule", [])
+    assert "re-encoded as the branch head" in h3_pixel_note
+    assert "Exact freeze copies the pre-cut latents" in h3_pixel_note
+
+    avatar_note = latent_jobs.branch_head_mode_note(
+        "longcat_avatar", AVATAR_RULE_DEF, "pixel_rule", [])
+    assert "kept run is decoded into the branch guide" in avatar_note
+    assert "Exact freeze copies the pre-cut latents" in avatar_note
+
+    assert latent_jobs.branch_head_mode_note("vace_14B", {}, None, []) == ""
+
+
+def test_h3_branch_blockers_cover_the_job_modes():
+    def blockers(model_def=H3_DEF, **kwargs):
+        return latent_jobs.h3_branch_blockers("minimax_h3_fl2va", model_def, **kwargs)
+
+    assert blockers(guidance_phases=2, video_prompt_type="~") == ["two-phase with tiling"]
+    assert blockers(guidance_phases=1, video_prompt_type="~") == []
+    assert latent_jobs.h3_branch_blockers(
+        "minimax_h3_fl2va", {"architecture": "minimax_h3_fl2va", "pdd": True}) == ["PDD"]
+    assert blockers(audio_prompt_type="2") == ["the control-video audio mode"]
+    assert blockers(video_prompt_type="G", denoising_strength=0.5) == [
+        "the control-video refinement mode",
+    ]
+    assert blockers(video_prompt_type="G", denoising_strength=1.0) == []
+    assert blockers(outpainting_dims=(2, 2, 3, 3)) == ["outpainting"]
+    assert latent_jobs.h3_branch_blockers(
+        "minimax_h3_ref2va", {"architecture": "minimax_h3_ref2va"},
+        audio_prompt_type="2") == []
+    assert latent_jobs.h3_branch_blockers("ltx2_22B", LTX2_DEF) == []
+
+
+def test_branch_head_ui_refresh_returns_row_dropdown_and_note():
+    from shared.utils import latent_ui
+
+    ctx = latent_ui.UiContext(
+        get_model_def=lambda model_type: LTX2_DEF if model_type == "ltx2_22B" else (
+            H3_DEF if model_type == "minimax_h3_fl2va" else {}),
+        get_state_model_type=lambda state: state.get("model_type", ""),
+        get_base_model_type=lambda model_type: model_type,
+        end_frames_option_visible=lambda model_def, prompt_type: False,
+        input_video_strength_visible=lambda model_def, prompt_type, video_prompt_type: False,
+        video_input_label_with_info=lambda label, value: label,
+        get_outpainting_dims=lambda outpainting, ratio: None,
+    )
+    jobs = type("Jobs", (), {"model_types_handlers": {}})()
+    ui = latent_ui.BranchUi(ctx, jobs)
+
+    row, dropdown, note = ui.refresh_branch_head_mode(
+        {"model_type": "ltx2_22B"}, "V", True, "full_freeze")
+    assert row["visible"] is True
+    assert dropdown["visible"] is True
+    assert dropdown["interactive"] is False
+    assert dropdown["value"] == "pixel_rule"              # stale mode normalized
+    assert dropdown["choices"] == [
+        ("Rebuild overlap for continuous motion (decoded guide)", "pixel_rule"),
+    ]
+    assert note["visible"] is True
+    assert "Only the rebuild mode" in note["value"]
+
+    row, dropdown, note = ui.refresh_branch_head_mode(
+        {"model_type": "vace_14B"}, "V", True, None)
+    assert row["visible"] is False
+    assert dropdown["visible"] is False
+    assert dropdown["choices"] == [] and dropdown["value"] is None
+    assert note["visible"] is False and note["value"] == ""
+
+    row, dropdown, note = ui.refresh_branch_head_mode(
+        {"model_type": "minimax_h3_fl2va"}, "V", True, "full_freeze",
+        guidance_phases=2, video_prompt_type="~")
+    assert row["visible"] is True and dropdown["value"] == "full_freeze"
+    assert dropdown["interactive"] is False
+    assert "two-phase with tiling" in note["value"]
+    assert "still runs and rebuilds the pre-cut section" in note["value"]
+
+    row, dropdown, note = ui.refresh_branch_head_mode(
+        {"model_type": "ltx2_22B"}, "V", False, "pixel_rule")
+    assert row["visible"] is False
+    assert dropdown["visible"] is False
+    assert note["visible"] is False
+
+
+def test_branch_head_ui_offers_declared_h3_and_avatar_pixel_rule():
+    from shared.utils import latent_ui
+
+    ctx = latent_ui.UiContext(
+        get_model_def=lambda model_type: (
+            H3_RULE_DEF if model_type == "minimax_h3_fl2va" else
+            AVATAR_RULE_DEF if model_type == "longcat_avatar" else {}),
+        get_state_model_type=lambda state: state.get("model_type", ""),
+        get_base_model_type=lambda model_type: model_type,
+        end_frames_option_visible=lambda model_def, prompt_type: False,
+        input_video_strength_visible=lambda model_def, prompt_type, video_prompt_type: False,
+        video_input_label_with_info=lambda label, value: label,
+        get_outpainting_dims=lambda outpainting, ratio: None,
+    )
+    jobs = type("Jobs", (), {"model_types_handlers": {}})()
+    ui = latent_ui.BranchUi(ctx, jobs)
+
+    row, dropdown, note = ui.refresh_branch_head_mode(
+        {"model_type": "minimax_h3_fl2va"}, "V", True, "full_freeze")
+    assert row["visible"] is True
+    assert dropdown["visible"] is True
+    assert dropdown["interactive"] is True
+    assert dropdown["value"] == "full_freeze"
+    assert dropdown["choices"] == [
+        ("Rebuild overlap for continuous motion (re-encoded head)", "pixel_rule"),
+        ("Keep pre-cut latents exact (motion restarts at the cut)", "full_freeze"),
+    ]
+
+    row, dropdown, note = ui.refresh_branch_head_mode(
+        {"model_type": "longcat_avatar"}, "V", True, "pixel_rule")
+    assert row["visible"] is True
+    assert dropdown["visible"] is True
+    assert dropdown["interactive"] is True
+    assert dropdown["value"] == "pixel_rule"
+    assert dropdown["choices"] == [
+        ("Rebuild overlap for continuous motion (decoded guide)", "pixel_rule"),
+        ("Keep pre-cut latents exact (motion restarts at the cut)", "full_freeze"),
+    ]
+    assert "kept run is decoded into the branch guide" in note["value"]
+
+
+def test_branch_head_mode_is_an_accepted_setting():
+    from shared.utils.setting_names import accepted_setting_names, settings_error
+
+    assert "branch_head_mode" in accepted_setting_names()
+    assert "latent_branch_head_mode" in accepted_setting_names()
+    assert settings_error({"branch_head_mode": "pixel_rule"}) == ""
+    assert settings_error({"branch_head_mode": None}) == ""
+    assert settings_error({"latent_branch_head_mode": "pixel_rule"}) == ""
+
+def test_latent_branch_capability_audit_records_the_phase_1_contract(tmp_path):
+    """Phase-1 audit: the carried-prefix families and their declared head modes.
+
+    It is a headless read of the real handler declarations. A declared pixel
+    rule here is a capability/selector contract; the model-side branch paths are
+    implemented in phases 2 and 3.
+    """
+    from models.longcat.longcat_handler import family_handler as longcat_fh
+    from models.ltx2.ltx2_handler import family_handler as ltx2_fh
+    from models.magi_human.magi_human_handler import family_handler as magi_fh
+    from models.minimax_h3.minimax_h3_handler import family_handler as h3_fh
+    from models.wan.ovi_handler import family_handler as ovi_fh
+    from models.wan.wan_handler import family_handler as wan_fh
+
+    defs = {}
+    for handler in (h3_fh, longcat_fh, wan_fh, magi_fh, ovi_fh):
+        for name in handler.query_supported_types():
+            model_def = handler.query_model_def(name, {})
+            defs[name] = (str(model_def.get("architecture") or name), model_def)
+    for name in ("ltx2_19B", "ltx2_22B", "ltx2_25_22B"):
+        model_def = ltx2_fh.query_model_def(name, {})
+        defs[name] = (str(model_def.get("architecture") or name), model_def)
+
+    carried = {}
+    for _name, (base, model_def) in defs.items():
+        if base in latent_jobs._BRANCH_PREFIX_LAYOUTS:
+            carried[base] = (model_def, latent_jobs.branch_head_modes(base, model_def))
+
+    exact_only_with_continuation = sorted(
+        base for base, (model_def, modes) in carried.items()
+        if modes == ["full_freeze"] and model_def.get("video_continuation") is True
+    )
+    assert exact_only_with_continuation == []
+
+    # Every other carried-prefix family either has a pixel rule already or is
+    # one of the two allowed no-classic-continuation cases.
+    no_rule_other = sorted(
+        base for base, (model_def, modes) in carried.items()
+        if latent_jobs.branch_pixel_rule_capability(base, model_def) is None
+        and base not in exact_only_with_continuation
+        and base not in ("viggle_animate", "minimax_h3_tts_ref2va_pruned")
+    )
+    assert no_rule_other == []
+    assert carried["viggle_animate"][0].get("video_continuation") is False
+    assert carried["minimax_h3_tts_ref2va_pruned"][0].get("video_continuation") is None
+    assert carried["longcat_video"][1] == ["pixel_rule", "full_freeze"]
+    assert carried["longcat_avatar"][1] == ["pixel_rule", "full_freeze"]
+    assert carried["longcat_avatar_v1_5"][1] == ["pixel_rule", "full_freeze"]
+    assert carried["ltx2_22B"][1] == ["pixel_rule"]
+
+    ctx = stub_ctx(tmp_path)
+    for name in ("minimax_h3_control", "minimax_h3_control_pruned"):
+        model_def = h3_fh.query_model_def(name, {})
+        assert model_def.get("video_continuation") is True
+        assert latent_jobs.branch_head_modes(name, model_def) == ["pixel_rule", "full_freeze"]
+        assert latent_jobs._is_h3_family(name, model_def)
+        assert latent_jobs._is_all_latent_family(ctx, name, model_def)
+    for name in ("viggle_remake",):
+        model_def = h3_fh.query_model_def(name, {})
+        assert model_def.get("video_continuation") is False
+        assert latent_jobs.branch_pixel_rule_capability(name, model_def) is None
+        assert latent_jobs.branch_head_modes(name, model_def) == []
+        assert not latent_jobs._is_h3_family(name, model_def)
+
+def test_longcat_avatar_pixel_rule_sidecar_records_the_guide_head(tmp_path):
+    # The Avatar pixel-rule head is written by the shared recorder exactly like
+    # the other guide_pixels families: the kept source block is committed first,
+    # the 13-frame guide overlap is dropped from the head block, and the block
+    # and entry carry the pixel-rule mode plus the overlap metadata.
+    avatar = "longcat_avatar"
+    vae_file = "Wan2.1_VAE.pth"
+    vae_sha = "ab12"
+    source = latent_io.build_latent_sidecar(
+        [torch.zeros(16, 33, 32, 32, dtype=torch.float16)],
+        [{"prompt": "window 1", "seed": 7, "steps": 20, "denoising_strength": 1.0,
+          "head_trim": 0, "tail_trim": 0, "frame_count": 129}],
+        app_version=APP_VERSION, model_type=avatar, base_model_type=avatar,
+        model_filename="longcat_avatar.safetensors", loras=(),
+        vae_file=vae_file, vae_sha256=vae_sha, vae_z_dim=16, vae_dtype="32",
+        width=256, height=256, fps=16.0, latent_stride=4, frame_offset=1,
+        is_hdr=False,
+    )
+    entry = latent_io.latent_payload(source)
+    point = latent_io.branch_point_for_frame(entry, 129)
+    assert point is not None
+    carried = latent_io.carry_over_latent_windows(source, point)
+    prefix, error = latent_jobs._prepare_branch_prefix(
+        entry, point, carried, base_model_type=avatar, video_length=100,
+        reuse_frames=13, audio_entry=None, model_def={"branch_pixel_rule": "guide_pixels"},
+        vae_file=vae_file, vae_sha256=vae_sha, head_mode="pixel_rule")
+    assert error == "" and prefix is not None
+    assert prefix["head_mode"] == "pixel_rule"
+    assert int(prefix["prefix_latents"].shape[1]) == 4
+    assert int(prefix["assembly_overlap"]) == 13
+
+    # The model's pixel-rule payload: 4 guide latents plus 25 new latents for
+    # the 113-frame head window; its 13-frame head and one-frame tail trim
+    # deliver 99 new frames after the 129-frame kept region.
+    head_latents = torch.zeros(16, 29, 32, 32, dtype=torch.float16)
+    head_payload = latent_io.build_latent_payload(
+        head_latents, app_version=APP_VERSION, model_type=avatar, base_model_type=avatar,
+        model_filename="longcat_avatar.safetensors", vae_file=vae_file, vae_sha256=vae_sha,
+        vae_z_dim=16, vae_dtype="32", frames=113, fps=16.0, seed=7, prompt="head",
+        denoising_strength=1.0, steps=20, latent_stride=4, frame_offset=1)
+    rec = latent_jobs.LatentWindowRecorder(
+        stub_ctx(tmp_path), model_def={"branch_pixel_rule": "guide_pixels"},
+        model_type=avatar, base_model_type=avatar,
+        branch_prefix=prefix,
+        branch_cut_video_block=latent_io.branch_cut_window_block(source, point))
+    media = str(tmp_path / "avatar_branch.mp4")
+    rec.on_window(head_payload, {}, media, 1,
+                  **window_args(sliding_window=True, source_video_overlap_frames_count=13,
+                                automatic_trim_last_frames=1, written_frame_count=228))
+    saved = latent_io.load_latent_file(latent_io.latent_sidecar_path(media))
+    entry = saved[latent_io.LATENT_FORMAT_ID]
+    assert latent_io.sidecar_total_frames(entry) == 228
+    assert entry.get("length_verified") is not False
+    assert len(entry["windows"]) == 2
+    cut_block, head_block = entry["windows"]
+    assert cut_block.get("head_trim") == 0 and cut_block.get("tail_trim") == 0
+    assert "branch_head_mode" not in cut_block
+    assert head_block.get("head_trim") == 13
+    assert head_block.get("tail_trim") == 1
+    assert head_block.get("branch_head_mode") == "pixel_rule"
+    assert head_block.get("overlap_latents") == 4
+    assert head_block.get("overlap_decoded") == 13
+    assert entry.get("branch_head_mode") == "pixel_rule"
 

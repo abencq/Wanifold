@@ -1528,6 +1528,36 @@ def tail_latents_for_overlap(overlap_frames, stride: int = 0, offset: int = 0):
     return n, offset + stride * (n - 1)
 
 
+def h3_tail_latents_for_overlap(overlap_frames, max_latents=None, max_frames=None):
+    """The smallest MiniMax H3 tail on the 2+5k latent grid whose 5+17k decoded
+    run reaches ``overlap_frames`` (N), clamped to the source run's kept count
+    and its committed frame length (O). Returns ``(n, o)``.
+
+    H3's piecewise layout cannot use the linear ``tail_latents_for_overlap``
+    arithmetic: N = 2 + 5k and O = 5 + 17k. The bridge may overshoot the
+    requested overlap by up to 17 frames, but never past the kept region.
+    """
+    r = max(1, int(overlap_frames or 0))
+    k = 0 if r <= 5 else (r - 5 + 16) // 17
+    n, o = 2 + 5 * k, 5 + 17 * k
+    if max_latents is not None:
+        max_latents = int(max_latents)
+        if max_latents < 2:
+            return 0, 0
+        n = min(n, 2 + 5 * ((max_latents - 2) // 5))
+        o = h3_video_latent_pixel_frames(n)
+    if max_frames is not None:
+        max_frames = int(max_frames)
+        if max_frames < 5:
+            return 0, 0
+        allowed_n = 2 + 5 * ((max_frames - 5) // 17)
+        n = min(n, allowed_n)
+        o = h3_video_latent_pixel_frames(n)
+    if n < 2:
+        return 0, 0
+    return n, o
+
+
 def branch_head_window(entry: dict, branch_point: dict, requested_new_frames: int, *, stride: int = 0, offset: int = 0,
                        head_mode: str = "full_freeze", overlap_frames: int | None = None) -> dict:
     """The branch-shaped head window for a sidecar's containing window.
@@ -1537,15 +1567,16 @@ def branch_head_window(entry: dict, branch_point: dict, requested_new_frames: in
     latents complete K up to its committed end, so the window keeps K's own geometry; a
     cut at K's committed end takes K's whole run as the prefix and starts a fresh window
     whose length is the frozen head plus the request rounded up to the latent grid.
-    Linear layouts shrink that window to fit a short request; MiniMax H3 keeps K's layout
-    because its transformer needs the clip K was generated with, and absorbs the
-    overshoot into ``tail_trim_new``.
+    Linear layouts shrink that window to fit a short request; MiniMax H3 keeps its own
+    piecewise 2+5k / 5+17k arithmetic through :func:`h3_pixel_branch_head_plan`
+    (continuous-motion parity on that grid, not an exact 18-frame classic overlap).
 
     ``head_mode`` picks the freeze shape. "full_freeze" freezes the kept latents' whole
-    run at the head; "pixel_rule" (linear layouts only) freezes only the tail N latents
-    whose decoded length O reaches ``overlap_frames``
-    (:func:`tail_latents_for_overlap`), and O becomes the assembly overlap, the guide and
-    the head trim. "pixel_rule" adds ``head_mode``, ``prefix_source``,
+    run at the head; "pixel_rule" (linear layouts, and MiniMax H3 through its own plan)
+    freezes only the tail N latents whose decoded length O reaches ``overlap_frames``
+    (:func:`tail_latents_for_overlap`; for H3, :func:`h3_tail_latents_for_overlap`),
+    and O becomes the assembly overlap, the guide and the head trim. "pixel_rule" adds
+    ``head_mode``, ``prefix_source``,
     ``head_prefix_latents``, ``overlap_latents``, ``overlap_decoded``,
     ``assembly_overlap``, ``guide_frames``, ``new_latents`` and ``shared_cut_frame`` (1
     when the window gives up the frame the cut stands on) to the keys the full freeze
@@ -1567,9 +1598,10 @@ def branch_head_window(entry: dict, branch_point: dict, requested_new_frames: in
     spec = specs[k - 1]
     is_h3 = _is_h3_spec(spec)
     if pixel_rule and is_h3:
-        # The H3 piecewise layout cannot express the tail's decoded length on a linear
-        # grid; H3 plans through h3_branch_head_plan and never asks for the pixel rule.
-        raise ValueError("the pixel rule is not supported for the MiniMax H3 piecewise layout (the H3 branch plan keeps its committed-totals arithmetic)")
+        # H3 cannot use the linear stride/offset arithmetic; its own plan slices
+        # the source tail on the 2+5k grid and decodes the 5+17k bridge.
+        return h3_pixel_branch_head_plan(entry, branch_point, requested_new_frames,
+                                         overlap_frames=overlap_frames)
     stride = int(stride or entry.get("latent_stride") or 0)
     offset = int(offset or entry.get("frame_offset") or 0)
     if stride <= 0:
@@ -1887,6 +1919,136 @@ def h3_branch_head_plan(entry: dict, branch_point: dict, requested_new_frames) -
     }
 
 
+def h3_pixel_branch_head_plan(entry: dict, branch_point: dict, requested_new_frames,
+                              *, overlap_frames=None, min_frames=124, max_frames=481) -> dict:
+    """The MiniMax H3 pixel-rule head window: an encoded head on the 5/17 grid.
+
+    The source tail is sliced on the H3 2+5k latent grid; its 5+17k decoded
+    bridge is what the model decodes, re-encodes into the same N head latents,
+    and freezes at the new window's head. The O bridge frames are dropped from
+    the assembly. A window-end cut is a fresh Case B window marked explicitly,
+    not inferred from the prefix's decoded length. This is continuous-motion
+    parity on the 5/17 grid, not the 18-frame classic overlap.
+
+    Returns the branch-shaped plan with ``case`` / ``cut_at_window_end`` /
+    ``anchor_head`` / ``clean_window_end``, the kept and committed frame
+    arithmetic, ``prefix_latents`` (the kept count), ``head_prefix_latents`` /
+    ``overlap_latents`` / ``overlap_decoded`` (N and O), ``assembly_overlap`` /
+    ``guide_frames`` (O), ``new_latents``, ``head_frame_num`` / ``head_output``
+    / ``head_trim_new``, ``frame_num`` / ``new_frames`` / ``tail_trim_new`` and
+    ``shared_cut_frame``. Raises ``ValueError`` for a non-H3/all-latent sidecar,
+    an off-grid prefix, a cut outside the committed range, or a bridge/head that
+    cannot fit the model's window geometry.
+    """
+    if not isinstance(branch_point, dict):
+        raise ValueError("branch_point must be the dict returned by branch_point_for_frame")
+    if not is_all_latent_entry(entry):
+        raise ValueError("h3_pixel_branch_head_plan plans all-latent files only")
+    specs = entry_window_specs(entry)
+    k = branch_window_position(entry, branch_point, specs)
+    spec = specs[k - 1]
+    if not _is_h3_spec(spec):
+        raise ValueError(f"window {k} is not a MiniMax H3 window (no piecewise 5/17 frame metadata)")
+    full_latents = int(spec["latents"].shape[1])
+    if full_latents < 2 or (full_latents - 2) % 5 != 0:
+        raise ValueError(f"window {k} holds {full_latents} latents, off the H3 2+5k latent grid")
+    prefix_latents = int(branch_point.get("latent_index") or 0)
+    if prefix_latents < 1:
+        raise ValueError(f"the branch point keeps no latents of window {k}")
+    if prefix_latents > full_latents:
+        raise ValueError(f"the branch point keeps {prefix_latents} latent(s) of window {k} with {full_latents}")
+    if prefix_latents < full_latents and (prefix_latents < 2 or (prefix_latents - 2) % 5 != 0):
+        raise ValueError(f"the H3 branch point keeps {prefix_latents} latent(s) of window {k}; the H3 prefix length sits on the 2+5k latent grid")
+
+    head_share = h3_head_trim_on_decoded_run(spec)
+    tail_trim = int(spec.get("tail_trim") or 0)
+    committed = _window_committed_frames(entry, spec)
+    committed_start = int(_window_committed_offsets(entry)[k - 1])
+    committed_end = committed_start + committed
+    natural = h3_video_latent_pixel_frames(full_latents)
+    decoded_window = _window_decoded_frames(entry, spec)
+    kept_frames = int(branch_point.get("kept_frames") or 0)
+    spliced = 1 if (int(spec.get("window_no") or 0) == 1 and entry_i2v_image(entry) is not None) else 0
+    committed_end_decoded = max(0, decoded_window - tail_trim)
+
+    requested = int(requested_new_frames or 0)
+    cut_at_window_end = prefix_latents == full_latents
+    shared_cut_frame = 0
+    if cut_at_window_end:
+        if not committed_start < kept_frames:
+            raise ValueError(f"the branch point (frame {kept_frames}) does not fall inside window {k}'s committed range ({committed_start}..{committed_end})")
+        decoded_prefix = min(natural, committed_end_decoded)
+        kept_decoded = max(0, decoded_prefix - head_share + spliced)
+        shared_cut_frame = 1 if requested > 1 else 0
+        requested_after_cut = max(0, requested - shared_cut_frame)
+        natural_new = requested_after_cut
+    else:
+        if not committed_start < kept_frames <= committed_end:
+            raise ValueError(f"the branch point (frame {kept_frames}) does not cut inside window {k}'s committed range ({committed_start}..{committed_end})")
+        decoded_prefix = min(h3_video_latent_pixel_frames(prefix_latents), committed_end_decoded)
+        kept_decoded = max(1, kept_frames - committed_start)
+        requested_after_cut = requested
+        natural_new = max(0, committed_end - kept_frames)
+
+    n, o = h3_tail_latents_for_overlap(overlap_frames, max_latents=prefix_latents,
+                                       max_frames=kept_frames)
+    if n < 2 or o < 1:
+        raise ValueError("the H3 branch point keeps too few frames for a pixel-rule bridge")
+    target = min(natural_new, requested_after_cut)
+    max_tail = max(0, int(max_frames) - o)
+    target = min(target, max_tail)
+    if requested_after_cut > 0 and target < 1 and max_tail > 0:
+        target = 1
+    min_j = max(1, (max(0, int(min_frames) - o) + 16) // 17)
+    max_j = (int(max_frames) - o) // 17 if int(max_frames) >= o else 0
+    if max_j < min_j:
+        raise ValueError(
+            f"the pixel-rule bridge ({o} frames) and the H3 window minimum "
+            f"({int(min_frames)} frames) do not fit the window ceiling "
+            f"({int(max_frames)} frames)")
+    target_j = max(1, (target + 16) // 17) if target > 0 else 1
+    j = min(max_j, max(min_j, target_j))
+    frame_num = o + 17 * j
+    tail_trim_new = max(0, 17 * j - target)
+    head_output = int(target)
+    new_latents = 5 * j
+
+    return {
+        "case": "B" if cut_at_window_end else "A",
+        "cut_at_window_end": bool(cut_at_window_end),
+        "anchor_head": False,
+        "clean_window_end": bool(tail_trim == 0),
+        "window_no": int(k),
+        "prefix_latents": int(prefix_latents),
+        "latent_count": int(full_latents),
+        "new_latents": int(new_latents),
+        "decoded_prefix": int(o),
+        "decoded_window": int(decoded_window),
+        "natural_decoded": int(natural),
+        "committed_start": int(committed_start),
+        "committed_end": int(committed_end),
+        "kept_frames": int(kept_frames),
+        "kept_decoded": int(kept_decoded),
+        "assembly_overlap": int(o),
+        "guide_frames": int(o),
+        "head_frame_num": int(frame_num),
+        "head_output": int(head_output),
+        "head_trim_new": int(tail_trim_new),
+        "frame_num": int(frame_num),
+        "new_frames": int(head_output),
+        "tail_trim_new": int(tail_trim_new),
+        "natural_new": int(natural_new),
+        "requested_new_frames": int(requested),
+        "shared_cut_frame": int(shared_cut_frame),
+        "head_mode": "pixel_rule",
+        "prefix_source": "tail",
+        "head_prefix_latents": int(n),
+        "overlap_latents": int(n),
+        "overlap_decoded": int(o),
+    }
+
+
+
 def decode_kept_windows(decode_window, kept_specs, kept_frames, *, is_i2v=False, i2v_image_frames=None):
     """The branch job's kept region as the first ``kept_frames`` frames of the
     sidecar's decoded video, assembled from a per-window decoder.
@@ -2125,7 +2287,7 @@ def branch_audio_prefix_latents(audio_entry, video_entry, branch_point, *, bridg
     return raw.reshape(1, int(raw.shape[0]), slice_info["count"], mel)
 
 
-def h3_branch_audio_prefix_latents(audio_entry, video_entry, branch_point):
+def h3_branch_audio_prefix_latents(audio_entry, video_entry, branch_point, *, bridge_frames=None):
     """The sidecar's kept MiniMax H3 audio latents, as the branch job's
     frozen audio prefix.
 
@@ -2134,15 +2296,18 @@ def h3_branch_audio_prefix_latents(audio_entry, video_entry, branch_point):
     stereo bins on dimension 0, read row-major), so one audio latent time
     step is one column of 64 values. This is the H3 companion of
     :func:`branch_audio_prefix_latents`: the same head/tail time-ratio
-    splice and clamps over that layout. The kept length follows the
-    resolved cut: with the cut inside the window (the mid-latent default or
-    the rounded resolution) the prefix is the head of the block; at the
-    window's committed end it is the block's committed tail. The ratio
-    compares the kept frames' duration at the video entry's ``fps`` against
-    the block's recorded ``samples`` at the entry's ``sample_rate`` (falling
-    back to the window's piecewise 5/17 decoded length when that
-    bookkeeping is missing; the fallback uses the window's *natural* length
-    — the block covers the full run, capped or not).
+    splice and clamps over that layout. ``bridge_frames`` restricts the
+    slice to the bridge a pixel-rule branch freezes, exactly as the linear
+    families do; unset it keeps the whole kept run for the full freeze. The
+    kept length follows the resolved cut: with the cut inside the window
+    (the mid-latent default or the rounded resolution) the prefix is the
+    head of the block; at the window's committed end it is the block's
+    committed tail. The ratio compares the kept frames' duration at the
+    video entry's ``fps`` against the block's recorded ``samples`` at the
+    entry's ``sample_rate`` (falling back to the window's piecewise 5/17
+    decoded length when that bookkeeping is missing; the fallback uses the
+    window's *natural* length — the block covers the full run, capped or
+    not).
 
     ``audio_entry``/``video_entry`` are the sidecar's ``wgp_latent/audio/1``
     and ``wgp_latent/1`` entries; ``branch_point`` is the dict returned by
@@ -2163,7 +2328,8 @@ def h3_branch_audio_prefix_latents(audio_entry, video_entry, branch_point):
         return None
     if not is_all_latent_entry(video_entry):
         return None
-    slice_info = _branch_audio_prefix_slice(audio_entry, video_entry, branch_point)
+    slice_info = _branch_audio_prefix_slice(audio_entry, video_entry, branch_point,
+                                            bridge_frames=bridge_frames)
     if slice_info is None or slice_info["layout"] != "h3":
         return None
     flat = slice_info["flat"]

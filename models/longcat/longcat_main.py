@@ -696,6 +696,19 @@ class LongCatModel:
         image_cond = None
         ref_latent = None
         num_ref_latents = 0
+        # A branch head from a latent file conditions on the file's own pixels, not
+        # on the new reference image as the first latent. Avatar's identity image is
+        # encoded as a separate reference latent and prepended below.
+        _branch_context = (
+            window_no == 1 and (
+                prefix_latents is not None
+                or (prefix_kept_windows is not None and int(prefix_kept_frames or 0) > 0)
+            )
+        )
+        _rule_head = (
+            window_no == 1 and prefix_latents is not None
+            and str(self.model_def.get("branch_pixel_rule") or "") == "guide_pixels"
+            and str(branch_head_mode or "") == "pixel_rule")
         if reference_image_enabled and ref_image is not None:
             if not torch.is_tensor(ref_image):
                 ref_image = torch.from_numpy(np.array(ref_image)).float().div_(127.5).sub_(1.).movedim(-1, 0)
@@ -710,7 +723,7 @@ class LongCatModel:
                 ref_image = ref_image.repeat(batch_size, 1, 1, 1)
             elif ref_image.shape[0] != batch_size:
                 raise ValueError("reference image batch size does not match prompts.")
-            if cond_video is None:
+            if cond_video is None and not _branch_context:
                 image_cond = ref_image
             else:
                 ref_latent = (self._reference_latent.to(self.device) if self._reference_latent is not None else
@@ -751,11 +764,7 @@ class LongCatModel:
         # The rule's head is always an encode: the file's latents slice the source run's
         # frames, not this window's, so the kept decode's tail goes to the door a video
         # continuation uses - and the canvas follows that decode.
-        _rule_head = (
-            window_no == 1 and prefix_latents is not None
-            and str(self.model_def.get("branch_pixel_rule") or "") == "guide_pixels"
-            and str(branch_head_mode or "") == "pixel_rule")
-        if _rule_head and image_cond is None and ref_latent is None:
+        if _rule_head:
             _rule_prefix = torch.as_tensor(prefix_latents)
             if _rule_prefix.dim() == 5:
                 _rule_prefix = _rule_prefix[0]
@@ -789,9 +798,6 @@ class LongCatModel:
                 # The continuation schedule follows the frames, and these are frames.
                 enhance_hf = _overlap > 1
             print(f"Latent branch: the kept latents of the source latent file were decoded to the {int(_head_pixels.shape[1])} guide frames of the head window: they are encoded and held at the window's first latents, exactly as the frames a continuation from a video file reads, and none of the file's latents are frozen.")
-        elif _rule_head:
-            # The reference image is the conditioning, so nothing from the file is frozen.
-            prefix_latents = None
 
         if torch.is_tensor(overlapped_latents):
             if overlapped_latents.dim() == 4:
@@ -906,7 +912,11 @@ class LongCatModel:
                 num_cond_frames=cond_image_frames,
                 tile_size=VAE_tile_size,
             )
-        if reference_image_enabled and ref_latent is None and self.is_avatar and num_cond_latents > 1:
+        if (reference_image_enabled and ref_latent is None and self.is_avatar
+                and num_cond_latents > 1 and not _branch_context):
+            # A non-branch continuation without an explicit reference image keeps
+            # the old first-latent anchor; a branch never substitutes the guide's
+            # first latent for the identity image.
             ref_latent = (self._reference_latent.to(self.device) if self._reference_latent is not None else
                           latents[:, :, :1].clone())
             num_ref_latents = 1

@@ -111,6 +111,9 @@ class family_handler:
                     "reference_image_enabled": True,
                     "no_background_removal": True,
                     "image_prompt_types_allowed": "TSVL",
+                    # The branch selector uses the decoded kept run as the guide,
+                    # with the identity image carried as a separate reference latent.
+                    "branch_pixel_rule": "guide_pixels",
                     "audio_stride": 1 if is_v1_5 else 2,
                 }
             )

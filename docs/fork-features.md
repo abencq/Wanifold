@@ -45,12 +45,20 @@ is spent once and the output can be tuned. And a shot you like stops being a one
 and the latent file is their second starting point, the exact latent the model ended on. From
 the video, the branch re-encodes the part you keep, and the quality steps down a little with every
 continuation built on the last. From the latent file, the kept part comes out at the quality of the
-original generation, seed and work preserved. With the default *Latent Branch: Head Window Freeze*
-choice, the frames around the cut are re-denoised; Ovi, Magi Human and the Wan text-to-video
-classes re-encode the kept tail as the new head, so that handoff is not bit-identical. *Full
-freeze (legacy)* keeps the kept latents verbatim where the family supports that prefix. For
-LTX2, MiniMax H3, Magi Human and Ovi the file also holds the audio latent, so the audio is
-re-decoded with it too.
+original generation, seed and work preserved. With the default *Branch head mode* choice
+(*Rebuild overlap for continuous motion*), the frames around the cut are re-denoised; Ovi,
+Magi Human, the Wan text-to-video classes and MiniMax H3 re-encode the kept tail as the new
+head, so that handoff is not bit-identical. LongCat Avatar decodes the kept run into the guide.
+Choosing *Keep pre-cut latents exact* keeps the kept latents verbatim where the family supports
+that prefix.
+The carried-prefix LTX2 models (19B / 22B / 2.5) are pixel_rule only: their branch always
+uses the decoded guide, so they cannot provide a verbatim full-freeze prefix. MiniMax H3 and
+LongCat Avatar default to rebuild overlap and also offer exact freeze where the prefix can
+be frozen; H3 job modes that block the prefix rebuild the pre-cut section. H3's rebuild is
+continuous-motion parity on the 5/17 grid, not exact 18-frame geometry. LongCat Avatar's
+audio follows the supplied aligned guide waveform; its file carries no audio latent, so
+there is no exact latent audio bridge. For LTX2, MiniMax H3, Magi Human and Ovi the file
+also holds the audio latent, so the audio is re-decoded with it too.
 
 <!-- image -->
 
@@ -82,7 +90,12 @@ my_shot_latent.pt        python -c "import torch; d = torch.load('my_shot_latent
   frames* field becomes the branch point, and the part you keep comes out at the quality of the
   original generation. You can keep branching from the same file. The frame count keeps the classic
   continuation's meaning: it is the new segment generated after the cut, and the job log prints the
-  planned result (kept, new, total) before the first window generates. If the length recorded in
+  planned result (kept, new, total) before the first window generates. The branch head mode is
+  chosen in the generation form: its choices come from the selected model, a single available mode
+  is locked, and an explicit unsupported mode is refused instead of converted. LTX2 is rebuild-only;
+  MiniMax H3 and LongCat Avatar default to rebuild overlap and also offer exact freeze where the
+  prefix can be frozen, and H3 jobs that block the frozen prefix still run with a rebuilt pre-cut
+  section. If the length recorded in
   the file ever disagrees with the video, *Latent Decode* still works, but a branch asks you to
   re-run the original generation first. The kept part of a branch is rebuilt from the latent file and
   never copied from the video — the video is only a viewing copy of what the file holds — so when

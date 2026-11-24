@@ -3070,6 +3070,10 @@ if not Path(config_load_filename).is_file():
     write_config(server_config, server_config_filename)
 else:
     server_config = read_config(config_load_filename)
+# The global latent-branch head mode is retired: the generation form owns the
+# per-job setting and jobs default from their model. Drop a legacy key from an
+# old config so it cannot influence any job or be saved back.
+server_config.pop("latent_branch_head_mode", None)
 
 server_config.setdefault("prevent_power_throttling", True)
 if args.prevent_power_throttling is None: args.prevent_power_throttling = server_config["prevent_power_throttling"]
@@ -3651,6 +3655,13 @@ def fix_settings(model_type, ui_defaults, min_settings_version = 0):
         ui_defaults["overrides"] = generation_overrides.format_overrides(override_values)
     model_def = get_model_def(model_type)
     base_model_type = get_base_model_type(model_type)
+    # The per-generation branch-head mode replaces the old global Config key.
+    # An absent value gets this model's default; an explicit unsupported value
+    # stays intact so queue/job validation can refuse it rather than silently
+    # converting it.
+    ui_defaults.pop("latent_branch_head_mode", None)
+    if "branch_head_mode" not in ui_defaults or ui_defaults.get("branch_head_mode") in (None, ""):
+        ui_defaults["branch_head_mode"] = latent_jobs.default_branch_head_mode(base_model_type, model_def)
     if model_def.get("image_outputs", False) and ui_defaults.get("image_mode", 0) == 0:
         ui_defaults["image_mode"] = 1
     duration_conversion = apply_video_length_duration(ui_defaults, model_def)
@@ -3812,6 +3823,8 @@ def get_factory_settings(model_type):
     model_settings = model_def.get("settings")
     if model_settings is not None:
         ui_defaults.update(copy.deepcopy(model_settings))
+    ui_defaults.setdefault("branch_head_mode", latent_jobs.default_branch_head_mode(base_model_type, model_def))
+    ui_defaults.pop("latent_branch_head_mode", None)
     if len(ui_defaults.get("prompt", "")) == 0:
         ui_defaults["prompt"] = get_default_prompt(i2v)
     # needs to implement settings md version for defaults/finetunes
@@ -7912,6 +7925,7 @@ def generate_media(
     # VAE upsampler runtime parameters (the latent branch's head window).
     spatial_upsampler_parameters=None,
     branch_latent_file=None,
+    branch_head_mode=None,
     save_latents_choice=None,
 ):
     filename_formatter = None
@@ -8486,9 +8500,14 @@ def generate_media(
                 _branch_decode_reason = str(exc)
                 raise gr.Error(_branch_decode_refusal(_branch_decode_reason))
             # Conditioning (Control Video, mask, reference images) conditions only the new
-            # segment, so a conditioning branch uses the full freeze and never the pixel
-            # rule's re-denoised bridge; the setting is still honoured for plain branches.
+            # segment. LTX2's conditioning grids start after the frozen guide, so an LTX2
+            # conditioning branch uses the full freeze. H3 Ref2VA and LongCat Avatar carry
+            # reference images through their model-side paths and keep the selected head
+            # mode; unsupported conditioning is refused by the gate rather than converted
+            # to the full freeze.
             _branch_conditioning_used = latent_jobs.branch_conditioning_requested(locals())
+            _branch_conditioning_forces_freeze = latent_jobs.branch_conditioning_requires_full_freeze(
+                str(base_model_type or ""), model_def, locals())
             # The queue gate is the same refusal; repeat it here so a direct generation
             # call cannot carry conditioning through a branch family that does not
             # implement it (and cannot combine it with a Start Image or heavy guide).
@@ -8496,12 +8515,19 @@ def generate_media(
                 latent_ctx, model_type, locals(), branch_info=branch_latent_info)
             if _branch_conditioning_error:
                 raise gr.Error(_branch_conditioning_error)
-            # The setting picks the head window's freeze shape (the pixel rule by default, the full
-            # freeze as the escape hatch); the family's declared capability decides whether it can.
-            _branch_head_mode = str(server_config.get("latent_branch_head_mode") or "pixel_rule")
-            if _branch_conditioning_used:
+            # The job-local setting picks the head window's freeze shape; the model's declared
+            # capability filters the choices. An absent value uses this model's default. An
+            # explicit unsupported value is refused here (and at queue validation), never
+            # silently converted to the other head shape.
+            _branch_head_mode, _branch_mode_error = latent_jobs.validate_branch_head_mode(
+                str(base_model_type or ""), model_def, branch_head_mode)
+            if _branch_mode_error:
+                raise gr.Error(f"From latent: {_branch_mode_error}")
+            if _branch_conditioning_forces_freeze:
                 _branch_head_mode = "full_freeze"
-                print("From latent: Control Video / reference / mask conditioning applies only to the new segment; the branch head uses the full freeze (the pixel-rule bridge is not combined with conditioning).")
+                print("From latent: LTX2 Control Video / reference / mask conditioning applies only to the new segment; the branch head uses the full freeze (the pixel-rule bridge is not combined with LTX2 conditioning).")
+            elif _branch_conditioning_used:
+                print("From latent: the model-side reference-image path applies to the new segment; it does not force the full freeze, so the selected head mode is used.")
             _branch_reuse_frames = min(sliding_window_size - latent_size, int(sliding_window_overlap or 0)) if test_any_sliding_window(model_type) else 0
             try:
                 branch_prefix, prefix_error = latent_jobs._prepare_branch_prefix(
@@ -8516,7 +8542,7 @@ def generate_media(
                     model_def=model_def,
                     head_mode=_branch_head_mode,
                     reuse_frames=_branch_reuse_frames,
-                    conditioning=_branch_conditioning_used,
+                    conditioning=_branch_conditioning_forces_freeze,
                 )
             except Exception as exc:
                 if _all_latent_job and branch_decode is None:
@@ -8526,42 +8552,30 @@ def generate_media(
                     _option = ", or run the job without the latent file" if (branch_latent_info or {}).get("video_present", True) else ""
                     raise gr.Error(f"From latent: the branch prefix could not be prepared ({exc}) and the kept region cannot be decoded either; the branch is refused; change the setting{_option}.")
                 branch_prefix, prefix_error = None, str(exc)
-            if _branch_conditioning_used and branch_prefix is None:
+            if _branch_conditioning_forces_freeze and branch_prefix is None:
                 raise gr.Error(
-                    "From latent: this branch carries Control Video / reference / mask conditioning, but the kept "
+                    "From latent: this LTX2 branch carries Control Video / reference / mask conditioning, but the kept "
                     "latent prefix could not be frozen for this job"
                     + (f" ({prefix_error})" if prefix_error else "")
-                    + ". Conditioning is applied only to the new segment and requires a frozen LTX2 branch prefix; "
+                    + ". LTX2 conditioning is applied only to the new segment and requires a frozen branch prefix; "
                     "run the job without the latent file, or remove that conditioning.")
             if branch_prefix is not None and latent_jobs._is_h3_family(base_model_type, model_def):
                 # The MiniMax H3 branch prefix freezes the tensor's head, so
                 # the job modes that overwrite it (or that change its latent
-                # grid) reject it here, before the head window is reshaped
-                # around it (the H3 branch job has no pixel prefix to fall
-                # back to, unlike the other families).
-                _h3_branch_blockers = []
-                if int(guidance_phases or 1) > 1:
-                    # LTX2-style: the plain two-phase job carries the branch
-                    # prefix (the phase-1 stage runs on a bilinear
-                    # half-resolution form of the kept latents, the phase-2
-                    # stage on them as-is); only the tiled phase-2 variant,
-                    # whose per-tile loop cannot re-freeze the head yet,
-                    # still falls back to a fresh encode.
-                    from models.minimax_h3.pipeline import H3_PHASE_2_TILING_FLAG
-                    if H3_PHASE_2_TILING_FLAG in (video_prompt_type or ""):
-                        _h3_branch_blockers.append("two-phase with tiling")
-                if model_def.get("pdd", False):
-                    _h3_branch_blockers.append("PDD")
-                _h3_ref2va = base_model_type in ("minimax_h3_ref2va", "minimax_h3_ref2va_pruned", "minimax_h3_tts_ref2va_pruned", "viggle_animate")
-                if "2" in (audio_prompt_type or "") and not _h3_ref2va:
-                    _h3_branch_blockers.append("the control-video audio mode")
-                if "G" in (video_prompt_type or "") and float(denoising_strength or 1.0) < 1.0:
-                    _h3_branch_blockers.append("the control-video refinement mode")
-                if outpainting_dims is not None:
-                    _h3_branch_blockers.append("outpainting")
+                # grid) cannot carry it. This is a warning, not a refusal: the
+                # job still runs and rebuilds the pre-cut section. The same
+                # blocker list feeds the selector's pre-generation note.
+                _h3_branch_blockers = latent_jobs.h3_branch_blockers(
+                    base_model_type, model_def,
+                    guidance_phases=guidance_phases,
+                    video_prompt_type=video_prompt_type,
+                    audio_prompt_type=audio_prompt_type,
+                    denoising_strength=denoising_strength,
+                    outpainting_dims=outpainting_dims,
+                )
                 if _h3_branch_blockers:
                     branch_prefix = None
-                    print("From latent: this model keeps the pre-cut section by re-compression, not bit-identically (the branch prefix is not supported with " + " and ".join(_h3_branch_blockers) + "); the new branch is generated after the cut.")
+                    print("From latent: warning: this model keeps the pre-cut section by re-compression, not bit-identically (the branch prefix is not supported with " + " and ".join(_h3_branch_blockers) + "); the job still runs and the new branch is generated after the cut.")
             if branch_prefix is not None:
                 _branch_audio_latents = branch_prefix.get("prefix_audio_latents")
                 if _branch_audio_latents is None:
@@ -8574,8 +8588,12 @@ def generate_media(
                     _branch_audio_note = f", plus its audio prefix of {int(_branch_audio_latents.shape[2])} latent frames"
                 if branch_prefix.get("head_mode") != "pixel_rule":
                     # The full freeze copies the whole kept run into the head window; the rule prints nothing
-                    # here, and only a failure to produce the decode is worth reporting.
-                    print(f"From latent: the pre-cut latents ({int(branch_prefix['prefix_latents'].shape[1])} latents, {branch_prefix['assembly_overlap']} decoded frames{_branch_audio_note}) are copied unchanged from the source latent file; the new branch is generated after the cut.")
+                    # here, and only a failure to produce the decode is worth reporting. LTX2 has no true
+                    # full-freeze path: its legacy full-freeze plan is decoded into the branch guide.
+                    if latent_jobs._is_ltx2_family(base_model_type, model_def):
+                        print(f"From latent: LTX2 has no full-freeze path; the pre-cut latents ({int(branch_prefix['prefix_latents'].shape[1])} latents, {branch_prefix['assembly_overlap']} decoded frames{_branch_audio_note}) are decoded into the branch guide, not copied unchanged; the new branch is generated after the cut.")
+                    else:
+                        print(f"From latent: the pre-cut latents ({int(branch_prefix['prefix_latents'].shape[1])} latents, {branch_prefix['assembly_overlap']} decoded frames{_branch_audio_note}) are copied unchanged from the source latent file; the new branch is generated after the cut.")
             else:
                 # prefix_error is empty when the rejection above already
                 # announced itself (e.g. the two-phase tiling blocker); only
@@ -9762,10 +9780,12 @@ def generate_media(
                 if branch_prefix is not None and window_no == 1:
                     # The kept section travels as latents because that is what the file
                     # holds; branch_head_mode says whether the plan built the pixel rule's
-                    # head or froze these latents themselves.
+                    # head or froze these latents themselves. The cut marker is explicit
+                    # for the H3 window-end Case B path, not inferred by the model.
                     latent_gen_kwargs["prefix_latents"] = branch_prefix["prefix_latents"]
                     latent_gen_kwargs["branch_head_mode"] = branch_prefix["head_mode"]
-                    if _branch_conditioning_used and branch_prefix.get("conditioning_start_frame") is not None:
+                    latent_gen_kwargs["branch_cut_at_window_end"] = bool(branch_prefix.get("cut_at_window_end"))
+                    if _branch_conditioning_forces_freeze and branch_prefix.get("conditioning_start_frame") is not None:
                         # LTX2 consumes a Control Video / reference image only on the
                         # new segment: start its conditioning grid after the frozen guide.
                         latent_gen_kwargs["branch_conditioning_start_frame"] = branch_prefix["conditioning_start_frame"]
@@ -12711,6 +12731,7 @@ def save_inputs(
             branch_from_latent,
             branch_fit_latent,
             branch_latent_file,
+            branch_head_mode,
               input_video_strength,
               video_guide_outpainting,
               video_guide_outpainting_ratio,
@@ -14076,6 +14097,36 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                 branch_family_ok = latent_jobs._is_all_latent_family(latent_ctx, str(base_model_type or ""), model_def)
                 branch_from_latent = gr.Checkbox(value= branch_from_latent_value , visible= len(filter_letters(image_prompt_type_value, "VL"))>0 and branch_family_ok , scale = 2, label= "From WanGP latent file", info= BRANCH_LATENT_TOOLTIP )
                 branch_latent_file = gr.File(file_types=[".pt"], type="filepath", value=ui_get("branch_latent_file", None), visible= len(filter_letters(image_prompt_type_value, "VL"))>0 and branch_from_latent_value and branch_family_ok , scale = 2, label= BRANCH_LATENT_FILE_LABEL, elem_id="branch_latent_file_input")
+                branch_head_modes = latent_jobs.branch_head_modes(str(base_model_type or ""), model_def)
+                branch_head_mode_default = latent_jobs.default_branch_head_mode(str(base_model_type or ""), model_def)
+                branch_head_mode_value = ui_get("branch_head_mode", branch_head_mode_default)
+                if branch_head_modes and branch_head_mode_value not in branch_head_modes:
+                    branch_head_mode_value = branch_head_mode_default
+                elif not branch_head_modes:
+                    branch_head_mode_value = None
+                branch_head_mode_blockers = latent_jobs.h3_branch_blockers(
+                    str(base_model_type or ""), model_def,
+                    guidance_phases=ui_get("guidance_phases", 1),
+                    video_prompt_type=ui_get("video_prompt_type", ""),
+                    audio_prompt_type=ui_get("audio_prompt_type", ""),
+                    denoising_strength=ui_get("denoising_strength", 1.0),
+                    outpainting_dims=get_outpainting_dims(
+                        ui_get("video_guide_outpainting", ""), ui_get("video_guide_outpainting_ratio", "")),
+                )
+                branch_head_mode_note_text = latent_jobs.branch_head_mode_note(
+                    str(base_model_type or ""), model_def, branch_head_mode_value, branch_head_mode_blockers)
+                branch_head_mode_visible = bool(branch_head_modes) and len(filter_letters(image_prompt_type_value, "VL"))>0 and branch_from_latent_value and branch_family_ok
+                with gr.Row(visible=branch_head_mode_visible) as branch_head_mode_row:
+                    branch_head_mode = gr.Dropdown(
+                        choices=latent_jobs.branch_head_mode_choices(str(base_model_type or ""), model_def),
+                        value=branch_head_mode_value,
+                        label="Branch head mode",
+                        info="Choose how the branch joins the kept frames. The choices are filtered to this model; a single available mode is locked.",
+                        interactive=len(branch_head_modes) > 1,
+                        scale=2,
+                    )
+                    with gr.Column(scale=3):
+                        branch_head_mode_note = gr.Markdown(branch_head_mode_note_text)
                 image_start_row, image_start, image_start_extra = get_image_gallery(label= "Images as starting points for new Videos in the Generation Queue" + (" (None for Black Frames)" if model_def.get("black_frame", False) else ''), value = ui_defaults.get("image_start", None), visible= "S" in image_prompt_type_value )
                 video_source_label = COMPANION_VIDEO_LABEL if (branch_from_latent_value and branch_family_ok) else VIDEO_SOURCE_LABEL
                 video_source_value = ui_defaults.get("video_source", None)
@@ -15430,6 +15481,7 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                         single_hidden_trigger_btn = gr.Button("trigger_countdown", visible=False, elem_id="trigger_info_single_btn")
 
         extra_inputs = prompt_vars + [wizard_prompt, wizard_variables_var, wizard_prompt_activated_var, prompt_info_label, wizard_prompt_info_label, video_prompt_column, image_prompt_column, image_prompt_type_group, image_prompt_type_radio, image_prompt_type_endcheckbox,
+                                      branch_head_mode_row, branch_head_mode_note,
                                       prompt_column_advanced, prompt_column_wizard_vars, prompt_column_wizard, alt_prompt_row, lset_name, save_lset_prompt_drop, advanced_row, speed_tab, audio_tab, postprocess_audio_prompt_col, quality_tab,
                                       sliding_window_tab, sub_parallel_window_row, misc_tab, prompt_enhancer_row, inference_steps_row, perturbation_row, audio_guide_row, custom_guide_row, RIFLEx_setting_col,
                                       video_prompt_type_video_guide, video_prompt_type_video_guide_alt, video_prompt_type_video_mask, video_prompt_type_image_refs, video_prompt_type_video_custom_dropbox, video_prompt_type_video_custom_checkbox,
@@ -15488,17 +15540,33 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
             prompt_enhancer_mode_dropdown.input(fn=build_prompt_enhancer_value, inputs=[prompt_enhancer_mode_dropdown, prompt_enhancer_think], outputs=[prompt_enhancer], show_progress="hidden")
             prompt_enhancer_think.input(fn=build_prompt_enhancer_value, inputs=[prompt_enhancer_mode_dropdown, prompt_enhancer_think], outputs=[prompt_enhancer], show_progress="hidden")
             image_prompt_type_radio.change(fn=branch_ui.refresh_image_prompt_type_radio, inputs=[state, image_prompt_type, image_prompt_type_radio, video_prompt_type, video_source, branch_from_latent, branch_fit_latent, branch_latent_file], outputs=[image_prompt_type, image_start_row, image_end_row, video_source, input_video_strength, keep_frames_video_source, branch_from_latent, branch_fit_latent, branch_latent_file, image_prompt_type_endcheckbox], show_progress="hidden").then(fn=None, inputs=None, outputs=None, js="() => window.wangpRefreshInputModes()")
-            branch_from_latent.change(fn=branch_ui.refresh_branch_from_latent, inputs=[state, image_prompt_type, image_prompt_type_radio, video_source, branch_from_latent, keep_frames_video_source, branch_fit_latent, prompt, seed, branch_latent_file], outputs=[branch_from_latent, keep_frames_video_source, branch_fit_latent, prompt, seed, branch_latent_file, video_source], show_progress="hidden")
+            branch_from_latent.change(fn=branch_ui.refresh_branch_from_latent, inputs=[state, image_prompt_type, image_prompt_type_radio, video_source, branch_from_latent, keep_frames_video_source, branch_fit_latent, prompt, seed, branch_latent_file, branch_head_mode], outputs=[branch_from_latent, keep_frames_video_source, branch_fit_latent, prompt, seed, branch_latent_file, video_source], show_progress="hidden")
             # The branch is validated as soon as the source video is picked,
             # long before the job (and its model load) runs: the latent file
             # is resolved from the uploaded name and its path reported here.
-            video_source.change(fn=branch_ui.refresh_branch_from_latent, inputs=[state, image_prompt_type, image_prompt_type_radio, video_source, branch_from_latent, keep_frames_video_source, branch_fit_latent, prompt, seed, branch_latent_file], outputs=[branch_from_latent, keep_frames_video_source, branch_fit_latent, prompt, seed, branch_latent_file, video_source], show_progress="hidden")
+            video_source.change(fn=branch_ui.refresh_branch_from_latent, inputs=[state, image_prompt_type, image_prompt_type_radio, video_source, branch_from_latent, keep_frames_video_source, branch_fit_latent, prompt, seed, branch_latent_file, branch_head_mode], outputs=[branch_from_latent, keep_frames_video_source, branch_fit_latent, prompt, seed, branch_latent_file, video_source], show_progress="hidden")
             keep_frames_video_source.input(fn=branch_ui.refresh_branch_frame_fit, inputs=[state, image_prompt_type, video_source, branch_from_latent, branch_fit_latent, keep_frames_video_source, branch_latent_file], outputs=[keep_frames_video_source], show_progress="hidden")
             video_source.change(fn=branch_ui.refresh_branch_frame_fit, inputs=[state, image_prompt_type, video_source, branch_from_latent, branch_fit_latent, keep_frames_video_source, branch_latent_file], outputs=[keep_frames_video_source], show_progress="hidden")
             # The latent file is the primary input: picking it (or dropping
             # it on the zone) validates the branch from the file alone and
             # auto-selects the companion video when exactly one is found.
-            branch_latent_file.change(fn=branch_ui.refresh_branch_from_latent_file, inputs=[state, image_prompt_type, branch_latent_file, video_source, branch_from_latent, keep_frames_video_source, branch_fit_latent, prompt, seed], outputs=[video_source, keep_frames_video_source, branch_fit_latent, prompt, seed, branch_latent_file], show_progress="hidden")
+            branch_latent_file.change(fn=branch_ui.refresh_branch_from_latent_file, inputs=[state, image_prompt_type, branch_latent_file, video_source, branch_from_latent, keep_frames_video_source, branch_fit_latent, prompt, seed, branch_head_mode], outputs=[video_source, keep_frames_video_source, branch_fit_latent, prompt, seed, branch_latent_file], show_progress="hidden")
+            # The model-filtered selector and its persistent availability note
+            # are refreshed together whenever the Location, branch switch, model
+            # choice or an H3-relevant job mode changes.
+            gr.on(
+                triggers=[image_prompt_type_radio.change, branch_from_latent.change, branch_head_mode.change,
+                          guidance_phases.change, video_prompt_type.change, audio_prompt_type.change,
+                          denoising_strength.change, video_guide_outpainting.change,
+                          video_guide_outpainting_ratio.change],
+                fn=branch_ui.refresh_branch_head_mode,
+                inputs=[state, image_prompt_type, branch_from_latent, branch_head_mode, guidance_phases,
+                        video_prompt_type, audio_prompt_type, denoising_strength,
+                        video_guide_outpainting, video_guide_outpainting_ratio],
+                outputs=[branch_head_mode_row, branch_head_mode, branch_head_mode_note],
+                show_progress="hidden",
+                queue=False,
+            )
             image_prompt_type_endcheckbox.change(fn=refresh_image_prompt_type_endcheckbox, inputs=[state, image_prompt_type, image_prompt_type_radio, image_prompt_type_endcheckbox, video_prompt_type], outputs=[image_prompt_type, image_end_row, input_video_strength] ) 
             video_prompt_type_image_refs.input(fn=refresh_video_prompt_type_image_refs, inputs = [state, video_prompt_type, video_prompt_type_image_refs,image_mode, image_prompt_type], outputs = [video_prompt_type, image_refs_row, remove_background_images_ref,  image_refs_relative_size, frames_positions,video_guide_outpainting_col, input_video_strength], show_progress="hidden")
             enhancer_label_inputs = [image_mode, video_prompt_type, image_prompt_type, image_start, image_end, image_refs, image_guide, image_mask_guide, video_source]
@@ -16529,6 +16597,7 @@ ui_ctx = latent_ui.UiContext(
     end_frames_option_visible=end_frames_option_visible,
     input_video_strength_visible=input_video_strength_visible,
     video_input_label_with_info=video_input_label_with_info,
+    get_outpainting_dims=get_outpainting_dims,
 )
 branch_ui = latent_ui.BranchUi(ui_ctx, latent_ctx)
 
