@@ -292,6 +292,13 @@ Within the latent-writing families, the branch head mode is chosen per job from 
 
 LTX2 (19B / 22B / 2.5 22B) is pixel_rule only: its engine decodes the kept latents into the branch guide and never freezes them verbatim. Choosing `full_freeze` does not create a verbatim LTX2 prefix.
 
+### Branch conditioning
+
+A *From WanGP latent file* branch conditions only the frames it generates after the cut, never the kept prefix. LTX2's carried-prefix classes are the full branch-conditioning path: Control Video, its paired Video Mask and reference images are accepted on the new segment, start at the first new frame after the kept prefix (`branch_conditioning_start_frame`), and force the `full_freeze` head shape because LTX2's conditioning grids start after the frozen guide; LTX2 still realizes that shape as its decoded guide, not a verbatim latent freeze. The pixel-rule bridge is not combined with LTX2 conditioning, and a trimmed window-end frozen head with conditioning is refused.
+
+The branch also refuses a Start Image (frame 0 is the kept run's own start image or decoded frame), a mask without the Control Video it masks, Control Video together with reference images, spatial outpainting, audio taken from the Control Video (`2` in `audio_prompt_type`), the "Aligned to the beginning of the Source Video" mode (`T`), and injected reference-frame positions below 1. LTX2 Edit Anything/MSR and JoyAI-Echo are refused for this conditioning because their per-window guide is not carried by the branch head; other non-LTX2 families without a wired model-side path refuse the conditioning rather than silently converting it.
+
+The narrower model-side paths are MiniMax H3 Ref2VA, which accepts reference images on the new segment without forcing `full_freeze` (H3 FL2VA and control variants refuse reference images; H3 Control Video, masks and audio refinement are refused), and LongCat Avatar, which carries exactly one identity reference image through its separate ref latent (extra reference images, Control Video and masks are refused).
 
 Two caveats apply whenever the pre-cut part of the output video comes from the latent file:
 
