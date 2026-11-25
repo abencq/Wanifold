@@ -1775,6 +1775,7 @@ def _build_cumulative_audio_payload(audio_entries):
         total_windows=len(latents),
         vocoder_file=str(first.get("vocoder_file") or ""),
         mel_bins=int(first.get("mel_bins") or 0),
+        audio_kind=str(first.get("audio_kind") or ""),
     )
 
 
@@ -3310,6 +3311,17 @@ def edit_latent_job(ctx, send_cmd, state, video_source, client_id="", plugin_dat
     if len(window_specs) > 1:
         print(f"Latent decode: reconstructing {len(window_specs)} windows from {os.path.basename(latent_source)}.")
 
+    # LongCat Avatar carries the supplied guide waveform, not a generated
+    # audio latent: its audio entry is marked waveform and is muxed directly
+    # after the video VAE decode, without loading an audio VAE.
+    audio_entry = latent_io.audio_latent_payload(sidecar_obj)
+    audio_windows = latent_io.audio_window_specs(audio_entry) if audio_entry is not None else []
+    audio_is_waveform = (
+        _is_longcat_family(ctx, str(entry.get("base_model_type") or ""), model_def)
+        and audio_entry is not None
+        and str(audio_entry.get("audio_kind") or "") == "waveform"
+    )
+
     if _is_h3_family(str(entry.get("base_model_type") or ""), model_def):
         _edit_latent_job_h3(ctx, send_cmd, state, video_source, client_id, plugin_data, sidecar_obj, entry, model_def, window_specs,
                             api_return_video_uint8, api_return_audio, api_suppress_metadata_images)
@@ -3422,6 +3434,16 @@ def edit_latent_job(ctx, send_cmd, state, video_source, client_id="", plugin_dat
         return
     frames = torch.cat(window_frames_list, dim=1) if len(window_frames_list) > 1 else window_frames_list[0]
     fps = float(entry.get("fps") or 0) or float(model_def.get("fps") or 24)
+
+    if audio_is_waveform and audio_windows:
+        audio_chunks = [spec["latents"] for spec in audio_windows]
+        _save_ltx2_decoded_video(
+            ctx, send_cmd, state, video_source, client_id, plugin_data,
+            frames, audio_chunks, int(audio_entry.get("sample_rate") or 0),
+            entry, audio_entry, fps, bool(entry_is_hdr),
+            api_return_video_uint8, api_return_audio, api_suppress_metadata_images,
+        )
+        return
 
     source_dir = os.path.dirname(str(video_source or ""))
     if len(source_dir) == 0:

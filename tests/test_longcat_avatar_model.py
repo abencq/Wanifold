@@ -12,8 +12,11 @@ and no source latent is frozen for a pixel-rule branch. It is a model-path
 contract test, not a live render.
 """
 
+import math
 import os
+import struct
 import sys
+import wave
 from types import SimpleNamespace
 
 import torch
@@ -24,6 +27,7 @@ if REPO_ROOT not in sys.path:
 
 from models.longcat.longcat_main import LongCatModel
 from models.longcat.modules.scheduling_flow_match_euler_discrete import FlowMatchEulerDiscreteScheduler
+from shared.utils import latent_io
 
 
 class FakeVAE:
@@ -181,3 +185,51 @@ def test_longcat_avatar_pixel_rule_branch_conditions_on_the_file_guide():
     assert model._audio_calls[0][0] == "dummy"
     assert model._audio_calls[0][1] == 113
     assert model._audio_calls[0][4] == 2
+
+
+def test_longcat_avatar_saves_guide_waveform_in_companion(tmp_path):
+    """The Avatar companion carries the guide waveform, not a generated audio latent."""
+    model = fake_avatar_model()
+    audio_path = tmp_path / "guide.wav"
+    sample_rate = 8000
+    sample_count = sample_rate
+    samples = [
+        int(0.25 * 32000 * math.sin(2.0 * math.pi * 440.0 * index / sample_rate))
+        for index in range(sample_count)
+    ]
+    with wave.open(str(audio_path), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(sample_rate)
+        handle.writeframes(b"".join(struct.pack("<h", sample) for sample in samples))
+
+    result = model.generate(
+        seed=1,
+        input_prompt="prompt",
+        sampling_steps=1,
+        frame_num=13,
+        batch_size=1,
+        height=256,
+        width=256,
+        guide_scale=1.0,
+        audio_cfg_scale=1.0,
+        audio_guide="dummy",
+        audio_guide_original=str(audio_path),
+        fps=16,
+        window_no=1,
+        save_latents=True,
+        latent_model_type="longcat_avatar",
+        app_version="test",
+        return_latent_slice=slice(0, None),
+    )
+
+    assert isinstance(result, dict)
+    companion = result["latent_file_obj"]
+    audio_entry = companion.get(latent_io.LATENT_FORMAT_ID_AUDIO)
+    assert audio_entry is not None
+    assert audio_entry["audio_kind"] == "waveform"
+    assert audio_entry["sample_rate"] == sample_rate
+    assert audio_entry["channels"] == 1
+    assert audio_entry["samples"] == sample_count
+    assert audio_entry["windows"][0]["samples"] == sample_count
+    assert audio_entry["shape"] == [1, sample_count]

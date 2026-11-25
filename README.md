@@ -63,9 +63,10 @@ uses the decoded guide, so they cannot provide a verbatim full-freeze prefix. Mi
 LongCat Avatar default to rebuild overlap and also offer exact freeze where the prefix can
 be frozen; H3 job modes that block the prefix rebuild the pre-cut section. H3's rebuild is
 continuous-motion parity on the 5/17 grid, not exact 18-frame geometry. LongCat Avatar's
-audio follows the supplied aligned guide waveform; its file carries no audio latent, so
-there is no exact latent audio bridge. For LTX2, MiniMax H3, Magi Human and Ovi the file
-also holds the audio latent, so the audio is re-decoded with it too.
+audio follows the supplied aligned guide waveform; its companion stores that waveform as
+an audio-guide payload, so Latent Decode muxes the same soundtrack. It is a guide waveform,
+not a generated audio latent. For LTX2, MiniMax H3, Magi Human and Ovi the file also holds
+the audio latent, so the audio is re-decoded with it too.
 
 ![A generation, and its latent file: re-decode it, or continue at the quality of the original](docs/images/fork/latent-flow.svg)
 

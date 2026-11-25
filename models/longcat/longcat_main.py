@@ -572,6 +572,7 @@ class LongCatModel:
         cfg_zero_step=-1,
         audio_guide=None,
         audio_guide2=None,
+        audio_guide_original=None,
         fps=None,
         window_start_frame_no=0,
         sample_solver=None,
@@ -1242,6 +1243,41 @@ class LongCatModel:
                 # sidecar: the job's windows stacked on one time dimension,
                 # the sidecar the sole content source of the video).
                 latent_file_obj = payload
+                # LongCat Avatar has no generated-audio VAE: its soundtrack is the
+                # supplied guide waveform, which the model only encodes for lip sync.
+                # Carry that waveform in the companion as an audio guide payload so
+                # Latent Decode can mux the same track without a fake audio latent.
+                if self.is_avatar and (window_no is None or int(window_no) == 1) and audio_guide is not None:
+                    try:
+                        guide_path = audio_guide_original or audio_guide
+                        guide_waveform, guide_rate = librosa.load(guide_path, sr=None, mono=False)
+                        guide_waveform = np.asarray(guide_waveform, dtype=np.float32)
+                        if guide_waveform.ndim == 1:
+                            guide_waveform = guide_waveform[None, :]
+                        if guide_waveform.shape[0] > 2:
+                            guide_waveform = guide_waveform[:2]
+                        audio_payload = latent_io.build_audio_latent_payload(
+                            torch.from_numpy(guide_waveform),
+                            [{"window_no": 1, "start_sample": 0, "samples": int(guide_waveform.shape[1])}],
+                            app_version=str(app_version or ""),
+                            model_type=str(latent_model_type or self.model_type or ""),
+                            base_model_type=str(self.base_model_type or ""),
+                            model_filename=os.path.basename(str(self.model_filename or "")),
+                            loras=lora_names,
+                            sample_rate=int(guide_rate),
+                            channels=int(guide_waveform.shape[0]),
+                            samples=int(guide_waveform.shape[1]),
+                            seed=int(seed),
+                            prompt=str(input_prompt)[:1000],
+                            denoising_strength=1.0,
+                            steps=int(len(timesteps)),
+                            total_windows=1,
+                            audio_kind="waveform",
+                        )
+                        latent_file_obj.update(audio_payload)
+                        print("Latent companion audio-guide waveform built.")
+                    except Exception as exc:
+                        print(f"Warning: the guide audio waveform was not saved: {exc}")
                 print(f"Latent companion payload built (compression {payload['wgp_latent/1']['compression']}).")
             except Exception as exc:
                 print(f"Warning: the latent companion file was not saved: {exc}")

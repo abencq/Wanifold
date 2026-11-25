@@ -9030,7 +9030,8 @@ def generate_media(
                 except Exception as exc:
                     print(f"Latent save: the kept region's audio could not be carried into the job's latent file ({exc}); the audio of the latent file starts at the branch window.")
         latent_audio_windows = []
-        if branch_carried is not None and branch_latent_info is not None:
+        if (branch_carried is not None and branch_latent_info is not None
+                and not latent_jobs._is_longcat_family(latent_ctx, str(base_model_type or ""), model_def)):
             _src_audio = latent_io.audio_latent_payload(branch_latent_info["sidecar_obj"])
             if _src_audio is not None:
                 # The carried windows' audio (1..K-1) and, for a rejected
@@ -9777,6 +9778,12 @@ def generate_media(
                     latent_gen_kwargs["latent_model_type"] = model_type
                     if save_latents_enabled:
                         latent_gen_kwargs["save_latents"] = True
+                if (latent_jobs._is_longcat_family(latent_ctx, str(base_model_type or ""), model_def)
+                        and original_audio_guide is not None):
+                    # The Avatar soundtrack is the original guide WanGP muxes,
+                    # not a cleaned/normalized conditioning copy the model reads.
+                    latent_gen_kwargs["audio_guide_original"] = original_audio_guide
+
                 if branch_prefix is not None and window_no == 1:
                     # The kept section travels as latents because that is what the file
                     # holds; branch_head_mode says whether the plan built the pixel rule's
