@@ -1215,6 +1215,10 @@ class MiniMaxH3Pipeline:
                     f"[WanGP][H3] The kept run holds {int(_kept_run.shape[1])} frame(s), fewer than the pixel-rule bridge ({_bridge_frames}); the branch cannot build its encoded head.")
             _head_pixels = _kept_run[:, -_bridge_frames:].float()
             _encoded_head = self._encode_video(_head_pixels, keep_all_latents=False)
+            # _encode_video returns the VAE's batched form (1, 24, T, H, W);
+            # the frozen head is the single sample's (24, T, H, W) latent.
+            if _encoded_head.dim() == 5 and int(_encoded_head.shape[0]) == 1:
+                _encoded_head = _encoded_head[0]
             if (_encoded_head.dim() != 4
                     or int(_encoded_head.shape[0]) != 24
                     or int(_encoded_head.shape[1]) != int(branch_prefix.shape[1])):
