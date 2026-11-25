@@ -1360,6 +1360,30 @@ def test_the_longcat_and_magi_families_declare_their_head_door():
     assert latent_jobs.branch_head_takes_rule("magi_human_distill", magi_defs["magi_human_distill"])
 
 
+def test_the_h3_and_longcat_avatar_continuation_classes_are_not_exact_freeze_only():
+    # The two families added in Phase 5 declare their own head door and offer
+    # both modes; the model-derived default is the pixel rule, so a classic
+    # continuation never falls back to exact-freeze-only.
+    from models.longcat.longcat_handler import family_handler as longcat_family_handler
+    from models.minimax_h3.minimax_h3_handler import family_handler as h3_family_handler
+
+    names = (
+        "minimax_h3_fl2va", "minimax_h3_fl2va_pruned",
+        "minimax_h3_control", "minimax_h3_control_pruned",
+        "minimax_h3_ref2va", "minimax_h3_ref2va_pruned",
+        LONGCAT, LONGCAT_AVATAR, "longcat_avatar_v1_5",
+    )
+    for name in names:
+        handler = h3_family_handler if name.startswith("minimax_h3") else longcat_family_handler
+        model_def = handler.query_model_def(name, {})
+        assert model_def.get("video_continuation") is True, name
+        assert latent_jobs.branch_pixel_rule_capability(name, model_def) in (
+            "encoded_head", "guide_pixels"), name
+        assert latent_jobs.branch_head_modes(name, model_def) == [
+            "pixel_rule", "full_freeze"], name
+        assert latent_jobs.default_branch_head_mode(name, model_def) == "pixel_rule", name
+
+
 def test_ovi_declares_the_encoded_head_like_the_plain_wan_classes():
     # Ovi shares the Wan 2.2 5B VAE and freezes its video prefix the same way, so it
     # names the same door - and its handler sits beside the Wan one.

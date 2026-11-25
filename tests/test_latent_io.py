@@ -273,6 +273,41 @@ def test_sidecar_file_roundtrip(tmp_path):
     assert specs[0]["latents"].shape == latent.shape
     torch.testing.assert_close(specs[0]["latents"], latent, rtol=0, atol=0)
 
+def test_pixel_rule_head_metadata_roundtrip(tmp_path):
+    """The pixel-rule head block's mode, overlap and trim fields survive a
+    sidecar write/read exactly as the branch reader needs them."""
+    latent = torch.zeros(16, 4, 32, 32, dtype=torch.float16)
+    meta = {
+        "prompt": "head window",
+        "seed": 7,
+        "steps": 20,
+        "denoising_strength": 1.0,
+        "head_trim": 5,
+        "tail_trim": 1,
+        "frame_count": 13,
+        "branch_head_mode": "pixel_rule",
+        "overlap_latents": 2,
+        "overlap_decoded": 5,
+    }
+    sidecar = latent_io.build_latent_sidecar(
+        [latent], [meta],
+        app_version="17.17", model_type="wan_14_14B", base_model_type="wan_14_14B",
+        model_filename="wan.safetensors", loras=(), vae_file="vae.pt", vae_sha256="ab",
+        vae_z_dim=16, vae_dtype="16", width=256, height=256, fps=16.0,
+        latent_stride=4, frame_offset=1,
+    )
+    path = str(tmp_path / "pixel_rule_head_latent.pt")
+    latent_io.write_latent_file(path, sidecar)
+    entry = latent_io.latent_payload(latent_io.load_latent_file(path))
+    assert entry["frames"] == 7
+    spec = latent_io.entry_window_specs(entry)[0]
+    assert spec["branch_head_mode"] == "pixel_rule"
+    assert spec["overlap_latents"] == 2
+    assert spec["overlap_decoded"] == 5
+    assert spec["head_trim"] == 5
+    assert spec["tail_trim"] == 1
+    assert spec["frame_count"] == 13
+
 
 # ---------------------------------------------------------------------------
 # Magi Human (Phase 1: the family predicate and the layout round-trip)

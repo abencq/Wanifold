@@ -1340,6 +1340,68 @@ def test_h3_pixel_rule_sidecar_window_end_metadata(tmp_path):
     assert entry.get("branch_head_mode") == "pixel_rule"
     assert head_block["h3_target_frames"] == 158
 
+
+def test_h3_pixel_rule_full_freeze_alternative(tmp_path):
+    # The same two H3 cuts under the other declared mode: full freeze keeps the
+    # whole kept latent run, so there is no encoded bridge and no pixel-rule
+    # overlap metadata. Mid-window it still regenerates the containing window;
+    # at the window end it leaves the fresh-window geometry to the caller.
+    sidecar = _h3_entry([_h3_latents()])
+    mid, _branch, error = _h3_branch(sidecar, 41, head_mode="full_freeze")
+    assert error == "" and mid is not None
+    assert mid["head_mode"] == "full_freeze"
+    assert int(mid["prefix_latents"].shape[1]) == 12
+    assert mid["assembly_overlap"] == mid["guide_frames"] == 39
+    assert (mid["head_frame_num"], mid["head_output"], mid["head_trim_new"]) == (124, 85, 0)
+    assert mid["kept_frames"] == 39 and mid["cut_at_window_end"] is False
+    assert "head_prefix_latents" not in mid and "overlap_decoded" not in mid
+    assert mid.get("audio_bridge_latents") is None
+
+    end, _branch, error = _h3_branch(
+        sidecar, H3_FRAMES, video_length=H3_FRAMES, head_mode="full_freeze")
+    assert error == "" and end is not None
+    assert end["head_mode"] == "full_freeze"
+    assert int(end["prefix_latents"].shape[1]) == H3_LATENTS
+    assert end["assembly_overlap"] == end["guide_frames"] == H3_FRAMES
+    assert end["head_frame_num"] is None and end["head_output"] is None
+    assert end["head_trim_new"] == 0
+    assert end["cut_at_window_end"] is True and end["anchor_head"] is False
+    assert "head_prefix_latents" not in end and "overlap_decoded" not in end
+    assert end.get("audio_bridge_latents") is None
+
+
+def test_h3_pixel_rule_rejects_off_grid_window_and_prefix(tmp_path):
+    # H3's piecewise layout is 2+5k latents: a window or a kept prefix off that
+    # grid is refused by the plan, and the production prefix path returns the
+    # refusal instead of silently falling back to a fresh window.
+    off_window = _h3_entry([_h3_latents(8)])
+    entry = latent_io.latent_payload(off_window)
+    point = latent_io.branch_point_for_frame(entry, 22)
+    assert point is not None
+    with pytest.raises(ValueError) as exc:
+        latent_io.h3_pixel_branch_head_plan(entry, point, H3_FRAMES)
+    assert "off the H3 2+5k latent grid" in str(exc.value)
+
+    sidecar = _h3_entry([_h3_latents()])
+    entry = latent_io.latent_payload(sidecar)
+    point = latent_io.branch_point_for_frame(entry, 41)
+    assert point is not None
+    bad_point = dict(point)
+    bad_point["latent_index"] = 3
+    with pytest.raises(ValueError) as exc:
+        latent_io.h3_pixel_branch_head_plan(entry, bad_point, H3_FRAMES)
+    assert "sits on the 2+5k latent grid" in str(exc.value)
+
+    carried = latent_io.carry_over_latent_windows(sidecar, bad_point)
+    prefix, error = latent_jobs._prepare_branch_prefix(
+        entry, bad_point, carried, base_model_type=H3, video_length=H3_FRAMES,
+        reuse_frames=18, audio_entry=None,
+        model_def={"architecture": H3, "branch_pixel_rule": "encoded_head"},
+        head_mode="pixel_rule")
+    assert prefix is None
+    assert "sits on the 2+5k latent grid" in error
+
+
 def test_pixel_rule_f241_end_cut_shape():
     # 9.1-1: the 241 -> 481 job. N = 1 + ceil((17 - 1) / 8) = 3 tail
     # latents, O = 1 + 8 * (3 - 1) = 17 frames. The plan keeps the kept
@@ -2915,6 +2977,98 @@ def test_latent_branch_capability_audit_records_the_phase_1_contract(tmp_path):
         assert latent_jobs.branch_head_modes(name, model_def) == []
         assert not latent_jobs._is_h3_family(name, model_def)
 
+
+def test_latent_branch_capability_matrix_for_all_latent_writing_families(tmp_path):
+    """Phase 6 matrix: every latent-writing family, its carried-prefix mode set,
+    and the selector contract. A declared pixel rule is not merely a label: the
+    carried-prefix families must offer it, and no classic-continuation family may
+    remain exact-freeze-only."""
+    from models.longcat.longcat_handler import family_handler as longcat_fh
+    from models.ltx2.ltx2_handler import family_handler as ltx2_fh
+    from models.magi_human.magi_human_handler import family_handler as magi_fh
+    from models.minimax_h3.minimax_h3_handler import family_handler as h3_fh
+    from models.wan.ovi_handler import family_handler as ovi_fh
+    from models.wan.wan_handler import family_handler as wan_fh
+
+    ltx2_types = (
+        "ltx2_19B", "ltx2_22B", "ltx2_25_22B", "ltx2_22B_edit_anything",
+        "ltx2_22B_msr", "ltx2_25_22B_msr", "ltx2_25_22B_alpha_gen",
+        "ltx2_25_22B_layout_to_render", "joyai_echo",
+    )
+
+    defs = {}
+    owners = {}
+    for handler in (h3_fh, longcat_fh, wan_fh, magi_fh, ovi_fh):
+        for name in handler.query_supported_types():
+            model_def = handler.query_model_def(name, {"architecture": name})
+            model_def["architecture"] = str(model_def.get("architecture") or name)
+            defs[name] = model_def
+            owners[name] = handler
+    for name in ltx2_types:
+        model_def = ltx2_fh.query_model_def(name, {"architecture": name})
+        model_def["architecture"] = str(model_def.get("architecture") or name)
+        defs[name] = model_def
+        owners[name] = ltx2_fh
+
+    ctx = stub_ctx(tmp_path, handlers={
+        name: type("RegistryHandler", (), {"__module__": handler.__module__})()
+        for name, handler in owners.items()
+    })
+
+    rows = {}
+    for name, model_def in defs.items():
+        base = str(model_def.get("architecture") or name)
+        if not latent_jobs._is_all_latent_family(ctx, name, model_def):
+            continue
+        rows[name] = (
+            base,
+            model_def,
+            latent_jobs.branch_head_modes(base, model_def),
+            latent_jobs.branch_head_mode_choices(base, model_def),
+            latent_jobs.branch_pixel_rule_capability(base, model_def),
+        )
+    assert rows
+
+    for name, (base, model_def, modes, choices, capability) in rows.items():
+        if base in latent_jobs._BRANCH_PREFIX_LAYOUTS:
+            if capability is None:
+                expected = ["full_freeze"]
+            elif latent_jobs._is_ltx2_family(base, model_def):
+                expected = ["pixel_rule"]
+            else:
+                expected = ["pixel_rule", "full_freeze"]
+            assert modes == expected, name
+            assert [code for _label, code in choices] == modes, name
+        else:
+            # No carried prefix: rebuild-only, no selector, no fake full freeze.
+            assert modes == [] and choices == [], name
+            assert latent_jobs.default_branch_head_mode(base, model_def) is None, name
+
+    # The exact-freeze trap is closed for every family with a classic
+    # video continuation. H3 TTS and Viggle Animate are the allowed
+    # non-continuation cases; the H3 control variants are in the matrix.
+    exact_only = sorted(
+        name for name, (base, model_def, modes, _choices, _capability) in rows.items()
+        if modes == ["full_freeze"] and model_def.get("video_continuation") is True
+    )
+    assert exact_only == []
+
+    for name in ("minimax_h3_fl2va", "minimax_h3_fl2va_pruned",
+                 "minimax_h3_control", "minimax_h3_control_pruned",
+                 "minimax_h3_ref2va", "minimax_h3_ref2va_pruned"):
+        assert rows[name][2] == ["pixel_rule", "full_freeze"], name
+        assert latent_jobs.default_branch_head_mode(rows[name][0], rows[name][1]) == "pixel_rule", name
+
+    for name in ("longcat_video", "longcat_avatar", "longcat_avatar_v1_5"):
+        assert rows[name][2] == ["pixel_rule", "full_freeze"], name
+        assert latent_jobs.default_branch_head_mode(rows[name][0], rows[name][1]) == "pixel_rule", name
+
+    assert rows["ltx2_22B"][2] == ["pixel_rule"]
+    for name in ("vace_14B", "ltx2_22B_edit_anything", "joyai_echo"):
+        assert rows[name][2] == [], name
+        assert rows[name][3] == [], name
+
+
 def test_longcat_avatar_pixel_rule_sidecar_records_the_guide_head(tmp_path):
     # The Avatar pixel-rule head is written by the shared recorder exactly like
     # the other guide_pixels families: the kept source block is committed first,
@@ -2978,4 +3132,32 @@ def test_longcat_avatar_pixel_rule_sidecar_records_the_guide_head(tmp_path):
     assert head_block.get("overlap_latents") == 4
     assert head_block.get("overlap_decoded") == 13
     assert entry.get("branch_head_mode") == "pixel_rule"
+
+    # Assembly/decode round-trip: the written branch sidecar reassembles the
+    # 228-frame output from its cut block and its pixel-rule head block, and
+    # the 129-frame kept prefix matches the source sidecar's decode.
+    def fake_decode(spec):
+        frames = 1 + 4 * (int(spec["latents"].shape[1]) - 1)
+        pixels = torch.arange(frames, dtype=torch.float32).reshape(1, frames, 1, 1)
+        return pixels.expand(3, frames, 256, 256).to(torch.uint8)
+
+    def assemble(entry_obj):
+        parts = []
+        for spec in latent_io.entry_window_specs(entry_obj):
+            frames = fake_decode(spec)
+            head_trim = int(spec.get("head_trim") or 0)
+            tail_trim = int(spec.get("tail_trim") or 0)
+            frames = frames[:, head_trim:max(head_trim, frames.shape[1] - tail_trim)]
+            parts.append(frames)
+        return torch.cat(parts, dim=1)
+
+    source_entry = latent_io.latent_payload(source)
+    source_decoded = assemble(source_entry)
+    branch_decoded = assemble(entry)
+    assert tuple(source_decoded.shape) == (3, 129, 256, 256)
+    assert tuple(branch_decoded.shape) == (3, 228, 256, 256)
+    torch.testing.assert_close(branch_decoded[:, :129], source_decoded[:, :129],
+                               rtol=0, atol=0)
+    # Avatar's soundtrack stays guide-only; the branch sidecar carries no audio entry.
+    assert latent_io.audio_latent_payload(saved) is None
 

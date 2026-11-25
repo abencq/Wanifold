@@ -105,7 +105,13 @@ def fake_avatar_model():
         None,
         None,
     )
-    model._build_audio_windows = lambda *args, **kwargs: torch.zeros(1, 8, 8)
+    model._audio_calls = []
+
+    def _fake_audio(audio_path, frame_num, fps, window_start_frame_no, audio_stride):
+        model._audio_calls.append((audio_path, frame_num, fps, window_start_frame_no, audio_stride))
+        return torch.zeros(1, 8, 8)
+
+    model._build_audio_windows = _fake_audio
     return model
 
 
@@ -169,3 +175,9 @@ def test_longcat_avatar_pixel_rule_branch_conditions_on_the_file_guide():
     assert model._reference_latent.shape == (1, 16, 1, 32, 32)
     assert model._reference_latent.min().item() == 1.0
     assert model._reference_latent.max().item() == 1.0
+    # The branch is still an Avatar job: the audio guide is consumed for the
+    # head window's audio embedding, separate from the identity reference.
+    assert len(model._audio_calls) == 1
+    assert model._audio_calls[0][0] == "dummy"
+    assert model._audio_calls[0][1] == 113
+    assert model._audio_calls[0][4] == 2
