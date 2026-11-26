@@ -729,6 +729,18 @@ def _decode_latent_tail(video_decoder, latents, tiling_config=None, interrupt_ch
     return tail.permute(3, 0, 1, 2).float().div_(127.5).sub_(1.0)
 
 
+def _branch_anchor_frame(branch_prefix_guide):
+    """The anchor image for a pixel-rule latent branch: the decoded guide's last frame.
+
+    A branch is read from the latent file, not from its optional companion video. That
+    video is preview-only and may be absent, so its last frame must not become the anchor.
+    Returns None when the guide has no frames; the caller then adds no anchor.
+    """
+    if branch_prefix_guide is None or int(branch_prefix_guide.shape[1]) <= 0:
+        return None
+    return branch_prefix_guide[:, -1]
+
+
 def _sidecar_window_decoder(video_decoder, tiling_config, interrupt_check, *,
                             hdr_enabled=False, hdr_transform=None, device=None):
     """The decode of one sidecar window, as ``decode_kept_windows`` expects it.
@@ -2112,24 +2124,29 @@ class LTX2:
         _append_injected_ref_entries(guiding_images, guiding_images_stage2)
 
         # Optional anchor token: a co-located keyframe for a pixel-rule latent branch.
-        # It is conditioning-only: the guide's last frame is placed at the first
-        # fresh frame's pixel position, the same convention injected references
-        # use. It never changes the frozen latents or the sidecar layout.
+        # It is conditioning-only: the decoded guide's last frame is placed at the
+        # first fresh frame's pixel position, the same convention injected references
+        # use. The companion video is preview-only and never supplies the anchor.
+        # It never changes the frozen latents or the sidecar layout.
         if (branch_prefix_guide is not None
                 and _branch_head_mode == "pixel_rule"
                 and _branch_anchor_strength > 0.0):
-            anchor_image = pre_video_frame
+            anchor_image = _branch_anchor_frame(branch_prefix_guide)
             if anchor_image is None:
-                anchor_image = branch_prefix_guide[:, -1]
-            anchor_frame_idx = int(prefix_frames_count or 0)
-            entry = (anchor_image, anchor_frame_idx, _branch_anchor_strength, "lanczos")
-            guiding_images.append(entry)
-            guiding_images_stage2.append(entry)
-            print(
-                f"[WanGP][LTX2] Branch anchor token: the guide's last frame is held at "
-                f"frame {anchor_frame_idx} of the head window at strength "
-                f"{_branch_anchor_strength:.2f} (pixel-rule branch only)."
-            )
+                print(
+                    "[WanGP][LTX2] Branch anchor token is ignored: the decoded branch guide "
+                    "has no frames. The companion video is preview-only and is not the anchor source."
+                )
+            else:
+                anchor_frame_idx = int(prefix_frames_count or 0)
+                entry = (anchor_image, anchor_frame_idx, _branch_anchor_strength, "lanczos")
+                guiding_images.append(entry)
+                guiding_images_stage2.append(entry)
+                print(
+                    f"[WanGP][LTX2] Branch anchor token: the decoded guide's last frame is held at "
+                    f"frame {anchor_frame_idx} of the head window at strength "
+                    f"{_branch_anchor_strength:.2f} (pixel-rule branch only)."
+                )
         elif _branch_anchor_strength > 0.0 and branch_prefix_guide is not None:
             print(
                 "[WanGP][LTX2] Branch anchor strength is ignored: the selected head mode "

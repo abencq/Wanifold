@@ -14154,7 +14154,7 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                         step=0.1,
                         value=branch_anchor_strength_value,
                         label="Branch anchor strength",
-                        info="LTX2 pixel_rule branches only: 0 = off (default); 1.0 adds the guide's last frame as a keyframe at the first fresh frame.",
+                        info="LTX2 pixel_rule branches only: 0 = off (default); 1.0 adds the decoded branch guide's last frame from the latent file as a keyframe at the first fresh frame. The companion video is preview-only.",
                         visible=str(base_model_type or "").startswith("ltx2"),
                         interactive=True,
                         scale=1,

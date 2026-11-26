@@ -233,8 +233,8 @@ def test_the_branch_conditioning_start_frame_reaches_the_ltx2_handler():
     assert 'latent_gen_kwargs["branch_conditioning_start_frame"]' in wgp_source
 def test_the_optional_branch_anchor_token_is_scoped_to_pixel_rule():
     """A' is an off-by-default knob, and it exists only for LTX2 pixel-rule
-    branches with a guide. The anchor is the guide's last frame at the first
-    fresh frame, not a frozen-latent shortcut or a sidecar change."""
+    branches with a guide. The anchor is the decoded guide's last frame at the
+    first fresh frame, not a frozen-latent shortcut or a sidecar change."""
     import inspect
     signature = inspect.signature(ltx2.LTX2.generate)
     assert signature.parameters["branch_anchor_strength"].default == 0.0
@@ -243,11 +243,28 @@ def test_the_optional_branch_anchor_token_is_scoped_to_pixel_rule():
     source = (ROOT / "models" / "ltx2" / "ltx2.py").read_text(encoding="utf-8")
     assert 'branch_prefix_guide is not None' in source
     assert '_branch_head_mode == "pixel_rule"' in source
+    assert 'anchor_image = _branch_anchor_frame(branch_prefix_guide)' in source
+    assert 'return branch_prefix_guide[:, -1]' in source
+    assert 'anchor_image = pre_video_frame' not in source
+    assert source.count("pre_video_frame") == 1
     assert 'anchor_frame_idx = int(prefix_frames_count or 0)' in source
     assert 'entry = (anchor_image, anchor_frame_idx, _branch_anchor_strength, "lanczos")' in source
     wgp_source = (ROOT / "wgp.py").read_text(encoding="utf-8")
     assert 'latent_gen_kwargs["branch_anchor_strength"]' in wgp_source
     assert 'latent_jobs._is_ltx2_family(str(base_model_type or ""), model_def)' in wgp_source
+
+
+def test_the_branch_anchor_frame_comes_from_the_guide_not_the_companion_video():
+    """A companion frame that differs from the decoded guide must not become the
+    anchor. The anchor is the guide's last frame; an empty guide adds no anchor."""
+    guide = torch.zeros(3, 17, 64, 96, dtype=torch.float32)
+    guide[:, -1] = 0.75
+    companion_frame = torch.full((3, 64, 96), -0.5, dtype=torch.float32)
+    anchor = ltx2._branch_anchor_frame(guide)
+    assert anchor.shape == (3, 64, 96)
+    assert torch.all(anchor == 0.75)
+    assert not torch.equal(anchor, companion_frame)
+    assert ltx2._branch_anchor_frame(torch.zeros(3, 0, 64, 96)) is None
 
 
 def test_the_branch_anchor_token_conditions_the_first_fresh_frame(encode_calls):
