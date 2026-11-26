@@ -1628,6 +1628,7 @@ class LTX2:
         guide_scale: float = 4.0,
         alt_guide_scale: float = 1.0,
         input_video=None,
+        pre_video_frame=None,
         prefix_frames_count: int = 0,
         window_no: int = 1,
         input_frames=None,
@@ -1673,6 +1674,8 @@ class LTX2:
         prefix_is_i2v=False,
         prefix_i2v_image_frames=None,
         branch_conditioning_start_frame: int | None = None,
+        branch_head_mode: str | None = None,
+        branch_anchor_strength: float = 0.0,
         audio_scale: float | None = None,
         outpainting_dims: list[int] | None = None,
         frame_num: int = 121,
@@ -1764,6 +1767,12 @@ class LTX2:
                 raise ValueError(
                     f"branch conditioning starts at frame {branch_start_frame} of a {int(frame_num)}-frame window; "
                     "there is no new segment to condition")
+        _branch_head_mode = str(branch_head_mode or "").strip()
+        try:
+            _branch_anchor_strength = float(branch_anchor_strength or 0.0)
+        except (TypeError, ValueError):
+            _branch_anchor_strength = 0.0
+        _branch_anchor_strength = max(0.0, min(1.0, _branch_anchor_strength))
         image_start = _coerce_image_list(image_start)
         image_end = _coerce_image_list(image_end)
         if frames_to_inject is None:
@@ -2101,6 +2110,31 @@ class LTX2:
             guiding_images_stage2.append(entry)
 
         _append_injected_ref_entries(guiding_images, guiding_images_stage2)
+
+        # Optional anchor token: a co-located keyframe for a pixel-rule latent branch.
+        # It is conditioning-only: the guide's last frame is placed at the first
+        # fresh frame's pixel position, the same convention injected references
+        # use. It never changes the frozen latents or the sidecar layout.
+        if (branch_prefix_guide is not None
+                and _branch_head_mode == "pixel_rule"
+                and _branch_anchor_strength > 0.0):
+            anchor_image = pre_video_frame
+            if anchor_image is None:
+                anchor_image = branch_prefix_guide[:, -1]
+            anchor_frame_idx = int(prefix_frames_count or 0)
+            entry = (anchor_image, anchor_frame_idx, _branch_anchor_strength, "lanczos")
+            guiding_images.append(entry)
+            guiding_images_stage2.append(entry)
+            print(
+                f"[WanGP][LTX2] Branch anchor token: the guide's last frame is held at "
+                f"frame {anchor_frame_idx} of the head window at strength "
+                f"{_branch_anchor_strength:.2f} (pixel-rule branch only)."
+            )
+        elif _branch_anchor_strength > 0.0 and branch_prefix_guide is not None:
+            print(
+                "[WanGP][LTX2] Branch anchor strength is ignored: the selected head mode "
+                "is not pixel_rule, so the co-located anchor token is not applied."
+            )
 
         tiling_config = _build_tiling_config(VAE_tile_size, fps, self.vae.tile_latents)
         def interrupt_check():

@@ -231,3 +231,38 @@ def test_the_branch_conditioning_start_frame_reaches_the_ltx2_handler():
     assert "reference_start_frame = int(branch_start_frame)" in source
     wgp_source = (ROOT / "wgp.py").read_text(encoding="utf-8")
     assert 'latent_gen_kwargs["branch_conditioning_start_frame"]' in wgp_source
+def test_the_optional_branch_anchor_token_is_scoped_to_pixel_rule():
+    """A' is an off-by-default knob, and it exists only for LTX2 pixel-rule
+    branches with a guide. The anchor is the guide's last frame at the first
+    fresh frame, not a frozen-latent shortcut or a sidecar change."""
+    import inspect
+    signature = inspect.signature(ltx2.LTX2.generate)
+    assert signature.parameters["branch_anchor_strength"].default == 0.0
+    assert "branch_head_mode" in signature.parameters
+    assert "pre_video_frame" in signature.parameters
+    source = (ROOT / "models" / "ltx2" / "ltx2.py").read_text(encoding="utf-8")
+    assert 'branch_prefix_guide is not None' in source
+    assert '_branch_head_mode == "pixel_rule"' in source
+    assert 'anchor_frame_idx = int(prefix_frames_count or 0)' in source
+    assert 'entry = (anchor_image, anchor_frame_idx, _branch_anchor_strength, "lanczos")' in source
+    wgp_source = (ROOT / "wgp.py").read_text(encoding="utf-8")
+    assert 'latent_gen_kwargs["branch_anchor_strength"]' in wgp_source
+    assert 'latent_jobs._is_ltx2_family(str(base_model_type or ""), model_def)' in wgp_source
+
+
+def test_the_branch_anchor_token_conditions_the_first_fresh_frame(encode_calls):
+    """The anchor token uses the injected-reference convention: a single guide
+    frame at frame 17, the first fresh frame after the 17-frame guide, with the
+    knob's strength. It is not marked a literal one-frame parking shortcut."""
+    guide = torch.zeros(17, 3, 64, 96, dtype=torch.float32)
+    item = helpers.image_conditionings_by_adding_guiding_latent(
+        images=[(guide[-1], 17, 1.0, "lanczos")],
+        height=64,
+        width=96,
+        **_encoder_kwargs(),
+    )[0]
+    assert isinstance(item, helpers.VideoConditionByKeyframeIndex)
+    assert item.frame_idx == 17
+    assert item.strength == 1.0
+    assert item.num_pixel_frames is None
+    assert encode_calls["n"] == 1

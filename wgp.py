@@ -7926,6 +7926,7 @@ def generate_media(
     spatial_upsampler_parameters=None,
     branch_latent_file=None,
     branch_head_mode=None,
+    branch_anchor_strength=0.0,
     save_latents_choice=None,
 ):
     filename_formatter = None
@@ -8523,6 +8524,11 @@ def generate_media(
                 str(base_model_type or ""), model_def, branch_head_mode)
             if _branch_mode_error:
                 raise gr.Error(f"From latent: {_branch_mode_error}")
+            try:
+                _branch_anchor_strength = float(branch_anchor_strength or 0.0)
+            except (TypeError, ValueError):
+                _branch_anchor_strength = 0.0
+            _branch_anchor_strength = max(0.0, min(1.0, _branch_anchor_strength))
             if _branch_conditioning_forces_freeze:
                 _branch_head_mode = "full_freeze"
                 print("From latent: LTX2 Control Video / reference / mask conditioning applies only to the new segment; the branch head uses the full freeze (the pixel-rule bridge is not combined with LTX2 conditioning).")
@@ -9791,6 +9797,9 @@ def generate_media(
                     # for the H3 window-end Case B path, not inferred by the model.
                     latent_gen_kwargs["prefix_latents"] = branch_prefix["prefix_latents"]
                     latent_gen_kwargs["branch_head_mode"] = branch_prefix["head_mode"]
+                    if (latent_jobs._is_ltx2_family(str(base_model_type or ""), model_def)
+                            and branch_prefix.get("head_mode") == "pixel_rule"):
+                        latent_gen_kwargs["branch_anchor_strength"] = _branch_anchor_strength
                     latent_gen_kwargs["branch_cut_at_window_end"] = bool(branch_prefix.get("cut_at_window_end"))
                     if _branch_conditioning_forces_freeze and branch_prefix.get("conditioning_start_frame") is not None:
                         # LTX2 consumes a Control Video / reference image only on the
@@ -12739,6 +12748,7 @@ def save_inputs(
             branch_fit_latent,
             branch_latent_file,
             branch_head_mode,
+            branch_anchor_strength,
               input_video_strength,
               video_guide_outpainting,
               video_guide_outpainting_ratio,
@@ -14123,6 +14133,12 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                 branch_head_mode_note_text = latent_jobs.branch_head_mode_note(
                     str(base_model_type or ""), model_def, branch_head_mode_value, branch_head_mode_blockers)
                 branch_head_mode_visible = bool(branch_head_modes) and len(filter_letters(image_prompt_type_value, "VL"))>0 and branch_from_latent_value and branch_family_ok
+                branch_anchor_strength_value = ui_get("branch_anchor_strength", 0.0)
+                try:
+                    branch_anchor_strength_value = float(branch_anchor_strength_value)
+                except (TypeError, ValueError):
+                    branch_anchor_strength_value = 0.0
+                branch_anchor_strength_value = max(0.0, min(1.0, branch_anchor_strength_value))
                 with gr.Row(visible=branch_head_mode_visible) as branch_head_mode_row:
                     branch_head_mode = gr.Dropdown(
                         choices=latent_jobs.branch_head_mode_choices(str(base_model_type or ""), model_def),
@@ -14131,6 +14147,17 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                         info="Choose how the branch joins the kept frames. The choices are filtered to this model; a single available mode is locked.",
                         interactive=len(branch_head_modes) > 1,
                         scale=2,
+                    )
+                    branch_anchor_strength = gr.Slider(
+                        minimum=0.0,
+                        maximum=1.0,
+                        step=0.1,
+                        value=branch_anchor_strength_value,
+                        label="Branch anchor strength",
+                        info="LTX2 pixel_rule branches only: 0 = off (default); 1.0 adds the guide's last frame as a keyframe at the first fresh frame.",
+                        visible=str(base_model_type or "").startswith("ltx2"),
+                        interactive=True,
+                        scale=1,
                     )
                     with gr.Column(scale=3):
                         branch_head_mode_note = gr.Markdown(branch_head_mode_note_text)

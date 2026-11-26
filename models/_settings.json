@@ -11,6 +11,7 @@
 	"branch_latent_file": null,
 	"branch_latent_search_dirs": [],
 	"branch_head_mode": null,
+	"branch_anchor_strength": 0.0,
 	"video_prompt_type": "",
 	"denoising_strength": 1.0,
 	"input_video_strength": 1.0,
