@@ -279,7 +279,7 @@ Arguments:
 *   `pause_reason`: Internal pause category reported to Deepy's runtime. Plugins normally leave this as `"tool"`.
 *   `requires_file_system`: When `True`, the tool is omitted unless Deepy's filesystem-reading option is enabled. This controls discovery only; the Plugin remains responsible for validating paths and access inside the callable.
 
-The helper returns the original callable. A Prime tool name cannot replace a built-in MCP tool or one registered by another enabled Plugin.
+The helper returns the original callable. A tool registered by Deepy Prime cannot replace a built-in MCP tool or one registered by another enabled Plugin.
 
 #### Deepy Zero native tools
 
