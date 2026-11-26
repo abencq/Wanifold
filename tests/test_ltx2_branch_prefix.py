@@ -267,6 +267,15 @@ def test_the_branch_anchor_frame_comes_from_the_guide_not_the_companion_video():
     assert ltx2._branch_anchor_frame(torch.zeros(3, 0, 64, 96)) is None
 
 
+def test_an_empty_companion_value_is_no_video_for_a_latent_branch():
+    """A latent-file branch must run from its file alone when the companion video
+    is absent. An empty picker value is normalized to no video before any frame
+    rate is read, so the branch does not fail on a zero frame count."""
+    source = (ROOT / "wgp.py").read_text(encoding="utf-8")
+    assert "if video_source is not None and len(str(video_source).strip()) == 0:" in source
+    assert "video_source = None" in source
+
+
 def test_the_branch_anchor_token_conditions_the_first_fresh_frame(encode_calls):
     """The anchor token uses the injected-reference convention: a single guide
     frame at frame 17, the first fresh frame after the 17-frame guide, with the

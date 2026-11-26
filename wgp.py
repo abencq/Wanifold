@@ -8039,6 +8039,11 @@ def generate_media(
     block_size = model_def.get("vae_block_size", 16)
     width, height = resolution.split("x")
     width, height = int(width) // block_size * block_size, int(height) // block_size * block_size
+    # An empty picker value is no source video. The latent-file branch can run
+    # from its file alone, so keep the empty string from reaching code that
+    # treats any non-None value as a video and reads its frame rate.
+    if video_source is not None and len(str(video_source).strip()) == 0:
+        video_source = None
 
     # The job's effective *Save Latents* decision: the *Misc.* tab
     # choice for this generation when it is set to *On* or *Off*,
