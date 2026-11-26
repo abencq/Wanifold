@@ -1696,7 +1696,7 @@ def build_server_for_session(session, settings: dict[str, Any] | None = None, to
         from .skills import SkillStore, skill_mcp
 
         skills = SkillStore(session._root / "user_skills")
-        # The enabled plugins' routing and the user's skills, for Prime and external agents alike, taken once per server (a Prime session)
+        # The enabled plugins' routing and the user's skills, for Deepy Prime and external agents alike, taken once per server (a Deepy Prime session)
         routing_instructions = "\n\n".join(part for part in (plugin_toolbox_instructions(), skills.instructions()) if part)
         if not compact_model_tools:  # Prime already carries these rules in its system prompt
             from shared.deepy import load_agent_instructions
