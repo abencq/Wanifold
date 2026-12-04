@@ -7,7 +7,7 @@
 # Wanifold — unofficial fork of WanGP
 
 [![fork of WanGP](https://img.shields.io/badge/fork_of-WanGP-blue)](https://github.com/deepbeepmeep/WanGP)
-![synced with upstream](https://img.shields.io/badge/synced_with_upstream-f4cfc125-orange)
+![synced with upstream](https://img.shields.io/badge/synced_with_upstream-5c3d1d9e-orange)
 ![upstream PRs open](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fapi.github.com%2Fsearch%2Fissues%3Fq%3Drepo%3Adeepbeepmeep%2FWanGP%2Bis%3Apr%2Bauthor%3Aabencq%2Bis%3Aopen&query=%24.total_count&label=upstream%20PRs%20open&color=blue)
 ![upstream PRs merged](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fapi.github.com%2Fsearch%2Fissues%3Fq%3Drepo%3Adeepbeepmeep%2FWanGP%2Bis%3Apr%2Bauthor%3Aabencq%2Bis%3Amerged&query=%24.total_count&label=upstream%20PRs%20merged&color=blue)
 
@@ -27,16 +27,16 @@ here builds natively for Linux instead of running the Windows binaries under Win
 build it offers is a Linux source build — those pull requests are Linux-specific by what they are, not by
 oversight.
 
-The `main` branch here is an integration branch: current upstream, plus my own work — **117 files,
-+17 521 lines** (excluding an added `tests/` suite), 152 authored commits, synced with upstream
-[`f4cfc125`](https://github.com/deepbeepmeep/WanGP/commit/f4cfc1259215577be9a2ee280c41efbedfb4459a)
-(WanGP v20.00). Everything general enough is submitted upstream, which means the 3 features below
+The `main` branch here is an integration branch: current upstream, plus my own work — **121 files,
++18 847 lines** (excluding an added `tests/` suite), 165 authored commits, synced with upstream
+[`5c3d1d9e`](https://github.com/deepbeepmeep/WanGP/commit/5c3d1d9eff572128397cd26bcc5d6adaca38549a)
+(WanGP v20.41). Everything general enough is submitted upstream, which means the 3 features below
 are **not in an official WanGP release today**.
 
 ## Latent saving, decoding and branching
 
 > **Status.** This feature is **being reworked**: refactored, improved and fixed. It is **not
-> verified against current upstream** (`f4cfc125`), so treat it as this fork's development branch
+> verified against current upstream** (`5c3d1d9e`), so treat it as this fork's development branch
 > rather than a released feature; where it stands upstream is given at the end of this section.
 
 **What it is.** Keep the latents a generation produced, saved as a companion latent file along the
@@ -108,7 +108,9 @@ my_shot_latent.pt        python -c "import torch; d = torch.load('my_shot_latent
   re-run the original generation first. The kept part of a branch is rebuilt from the latent file and
   never copied from the video — the video is only a viewing copy of what the file holds — so when
   that file cannot be decoded for the job, the branch stops and says why instead of continuing on
-  the video's frames. Run the job without the latent file to continue from the video.
+  the video's frames. Run the job without the latent file to continue from the video. For LTX2, a
+  branch with no companion video generates its soundtrack from the file's audio latents instead of
+  muxing a source waveform.
 
 - **Not covered:** the older LTX (0.9 / 1.0) builds its video in two stages, and its decode may add
   noise, so a re-decode would only be an approximation of the original. Hunyuan is not covered,
@@ -174,8 +176,10 @@ frames.
 
 | Feature | What it does | Upstream pull request |
 |---|---|---|
-| LongCat sparse attention indentation | LongCat sparse attention no longer stops a compile check with an IndentationError, and the attention calculations are unchanged | [#2664](https://github.com/deepbeepmeep/WanGP/pull/2664) open |
-| Audio handover of a continued video | Continuing a video with its original soundtrack leaves a short silence where the source soundtrack ends before its picture | [#2643](https://github.com/deepbeepmeep/WanGP/pull/2643) open |
+| LongCat sparse attention indentation | LongCat sparse attention no longer stops a compile check with an IndentationError, and the attention calculations are unchanged | ~~[#2664](https://github.com/deepbeepmeep/WanGP/pull/2664)~~ **addressed upstream, not merged** ![addressed upstream](https://img.shields.io/badge/addressed%20upstream-orange) in WanGP v20.40 [`e1b0699b`](https://github.com/deepbeepmeep/WanGP/commit/e1b0699b) |
+| Audio handover of a continued video | Continuing a video with its original soundtrack leaves a short silence where the source soundtrack ends before its picture | ~~[#2643](https://github.com/deepbeepmeep/WanGP/pull/2643)~~ **addressed upstream, not merged** ![addressed upstream](https://img.shields.io/badge/addressed%20upstream-orange) in WanGP v20.40 [`e1b0699b`](https://github.com/deepbeepmeep/WanGP/commit/e1b0699b) |
+| Helper programs and the terminal | ffmpeg, ffprobe and the other helper programs WanGP starts are given no keyboard and a process group of their own, so a program that reads the keyboard cannot leave the shell prompt dead | ~~[#2640](https://github.com/deepbeepmeep/WanGP/pull/2640)~~ **addressed upstream, not merged** ![addressed upstream](https://img.shields.io/badge/addressed%20upstream-orange) in WanGP v20.00 [`f4cfc125`](https://github.com/deepbeepmeep/WanGP/commit/f4cfc125) |
+| Blank Source Video | Video continuation task with an empty Source Video dividing the frame count by zero after the model loaded, instead of asking for the file | ~~[#2639](https://github.com/deepbeepmeep/WanGP/pull/2639)~~ **addressed upstream, not merged** ![addressed upstream](https://img.shields.io/badge/addressed%20upstream-orange) in WanGP v20.00 [`f4cfc125`](https://github.com/deepbeepmeep/WanGP/commit/f4cfc125) |
 | Ovi Audio Guidance | Audio Guidance setting ignored by Ovi generations, which ran at a fixed 4.0 | ~~[#2600](https://github.com/deepbeepmeep/WanGP/pull/2600)~~ **addressed upstream, not merged** ![addressed upstream](https://img.shields.io/badge/addressed%20upstream-orange) in WanGP v19.25 [`0e0a06f6`](https://github.com/deepbeepmeep/WanGP/commit/0e0a06f6) |
 | Console time stamps | Time stamps at the start of the console lines WanGP prints, on the lines the terminal draws only | [#2568](https://github.com/deepbeepmeep/WanGP/pull/2568) open |
 | Silent startup | SyntaxWarning printed at startup by the About tab credits line | ~~[#2565](https://github.com/deepbeepmeep/WanGP/pull/2565)~~ **addressed upstream, not merged** ![addressed upstream](https://img.shields.io/badge/addressed%20upstream-orange) in upstream's own 3D update of 2026-11-03 |
@@ -209,5 +213,5 @@ puts them, so switching either way keeps them.
 > their dates in **[docs/FORK.md](docs/FORK.md)**, and keeps the upstream licence, the in-tree notices and the
 > [third-party licence texts](docs/third_party_licenses/).
 
-<!-- front page: regenerated 2026-11-24 · 117 files +17521 lines · 152 authored commits · 15 open, 0 merged upstream -->
+<!-- front page: regenerated 2026-12-04 · 121 files +18847 lines · 165 authored commits · 13 open, 0 merged upstream -->
 <!-- END GENERATED -->
