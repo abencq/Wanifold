@@ -101,7 +101,9 @@ my_shot_latent.pt        python -c "import torch; d = torch.load('my_shot_latent
   re-run the original generation first. The kept part of a branch is rebuilt from the latent file and
   never copied from the video — the video is only a viewing copy of what the file holds — so when
   that file cannot be decoded for the job, the branch stops and says why instead of continuing on
-  the video's frames. Run the job without the latent file to continue from the video.
+  the video's frames. Run the job without the latent file to continue from the video. For LTX2, a
+  branch with no companion video generates its soundtrack from the file's audio latents instead of
+  muxing a source waveform.
 
 - **Not covered:** the older LTX (0.9 / 1.0) builds its video in two stages, and its decode may add
   noise, so a re-decode would only be an approximation of the original. Hunyuan is not covered,
