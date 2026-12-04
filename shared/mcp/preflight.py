@@ -15,6 +15,7 @@ from shared.api import apply_media_flag_defaults, apply_video_length_duration
 from shared.utils.frame_scheduler import fit_video_length, has_slash_commands, normalize_frame_count
 from shared.utils.subprocess_stdin import child_kwargs
 from shared.utils.virtual_media import strip_virtual_media_suffix
+from shared.utils.svg_files import open_image
 
 
 def task_settings(source):
@@ -64,7 +65,7 @@ def input_metadata(session, settings, explicit):
         path = Path(strip_virtual_media_suffix(item))
         record = {"role": role, "ref": given, "media_type": _mcp_media_type(str(path))}
         if record["media_type"] == "image":
-            with Image.open(path) as image:
+            with open_image(str(path)) as image:
                 record.update(zip(("width", "height"), upright_size(image)))
         elif record["media_type"] in {"audio", "video"}:
             if probe:
