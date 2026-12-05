@@ -28,7 +28,7 @@ build it offers is a Linux source build — those pull requests are Linux-specif
 oversight.
 
 The `main` branch here is an integration branch: current upstream, plus my own work — **121 files,
-+18 855 lines** (excluding an added `tests/` suite), 166 authored commits, synced with upstream
++18 855 lines** (excluding an added `tests/` suite), 167 authored commits, synced with upstream
 [`5c3d1d9e`](https://github.com/deepbeepmeep/WanGP/commit/5c3d1d9eff572128397cd26bcc5d6adaca38549a)
 (WanGP v20.41). Everything general enough is submitted upstream, which means the 3 features below
 are **not in an official WanGP release today**.
@@ -116,7 +116,7 @@ my_shot_latent.pt        python -c "import torch; d = torch.load('my_shot_latent
   noise, so a re-decode would only be an approximation of the original. Hunyuan is not covered,
   because a branch on its image-driven models would not keep the starting image exactly.
 
-- 26 files, +8 433 lines, `shared/utils/latent_io.py` alone being 2 276 of them (PR #2441)
+- 29 files, +8 835 lines, `shared/utils/latent_io.py` alone being 2 276 of them (PR #2441)
 - the settings are documented in [docs/SETTINGS.md](docs/SETTINGS.md)
 - upstream: **[PR #2441](https://github.com/deepbeepmeep/WanGP/pull/2441)** — open, not accepted, so
   today this needs the fork
@@ -213,5 +213,5 @@ puts them, so switching either way keeps them.
 > their dates in **[docs/FORK.md](docs/FORK.md)**, and keeps the upstream licence, the in-tree notices and the
 > [third-party licence texts](docs/third_party_licenses/).
 
-<!-- front page: regenerated 2026-12-04 · 121 files +18855 lines · 166 authored commits · 13 open, 0 merged upstream -->
+<!-- front page: regenerated 2026-12-05 · 121 files +18855 lines · 167 authored commits · 13 open, 0 merged upstream -->
 <!-- END GENERATED -->
