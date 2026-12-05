@@ -116,7 +116,7 @@ my_shot_latent.pt        python -c "import torch; d = torch.load('my_shot_latent
   noise, so a re-decode would only be an approximation of the original. Hunyuan is not covered,
   because a branch on its image-driven models would not keep the starting image exactly.
 
-- 29 files, +8 835 lines, `shared/utils/latent_io.py` alone being 2 276 of them (PR #2441)
+- 29 files, +8 833 lines, `shared/utils/latent_io.py` alone being 2 276 of them (PR #2441)
 - the settings are documented in [docs/SETTINGS.md](docs/SETTINGS.md)
 - upstream: **[PR #2441](https://github.com/deepbeepmeep/WanGP/pull/2441)** — open, not accepted, so
   today this needs the fork
