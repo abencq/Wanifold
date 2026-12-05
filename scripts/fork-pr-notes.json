@@ -43,7 +43,7 @@
   ],
   "front_claim_sentence": "Everything general enough is submitted upstream, which means",
   "prs": {
-    "2441": { "area": "latents",   "wip": "refactored, improved and fixed", "note": "Save, decode and branch latents for Wan, LongCat, LTX-2, MiniMax H3, Magi Human and Ovi; pick a latent file straight from a video. Upstream has rewritten 14 of its 26 files since it branched, four of them no longer merge, and the splice into the MiniMax H3 transformer still merges quietly into the 58 lines upstream deleted there" },
+    "2441": { "area": "latents",   "wip": "refactored, improved and fixed", "note": "Save, decode and branch latents for Wan, LongCat, LTX-2, MiniMax H3, Magi Human and Ovi; pick a latent file straight from a video. The branch now carries upstream `main` (`5c3d1d9e`, WanGP v20.41), and its merge conflicts are resolved." },
     "2292": { "area": "filenames", "short": "the default filename", "note": "A default output filename for every model, with a template checked before the generation starts" },
     "2290": { "area": "filenames", "short": "the keywords, the format specs, the precheck", "note": "Effective-output keywords and Python format specs for the Output Filename box" },
     "2535": { "area": "dlss",      "note": "DLSS temporal upscaling at x3-x4, up to x6 on RTX 50, with the native Linux Frame Generation worker and installer" },

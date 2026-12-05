@@ -238,7 +238,7 @@ for n in sorted(open_nums, key=rank):
     area = areas.get(note['area'], note['area']) if note else '**TODO**'
     text = note['note'] if note else '**add a note for this PR in scripts/fork-pr-notes.json** (%s)' % info[n]['title']
     if note and note.get('wip'):    # still being reworked here: the ledger says it in the front page's words
-        text = '**Being reworked: %s**, and not verified against current upstream. %s' % (note['wip'], text)
+        text = '**Being reworked: %s**. %s' % (note['wip'], text)
     if note and note.get('detail'):  # the long form of a row: the ledger carries it, the front page the short
         text += ' ' + note['detail']
     L.append(row(area, text + sup(n), n))
