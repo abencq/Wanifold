@@ -9518,11 +9518,11 @@ def generate_media(
                         image_size = (int(_kept_entry.get("height")), int(_kept_entry.get("width")))
                     sample_fit_canvas = None
             elif window_no == 1 and image_start is None and (
-                    # The pixel rule takes no pixels from the companion: the head and the
-                    # kept prefix are slices of one decode of the latent file. An HDR
-                    # output keeps the pixel path.
+                    # The pixel rule and the full freeze take no pixels from the
+                    # companion: the branch reads the latent file, so the companion is
+                    # preview-only in both head modes. An HDR output keeps the pixel path.
                     (branch_prefix is not None
-                     and str(branch_prefix.get("head_mode") or "") == "pixel_rule"
+                     and str(branch_prefix.get("head_mode") or "") in ("pixel_rule", "full_freeze")
                      and "&" not in video_prompt_type)
                     # No companion video at all: the same bookkeeping from the file's records.
                     or (len(str(video_source or "").strip()) == 0
