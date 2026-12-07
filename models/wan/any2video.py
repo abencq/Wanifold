@@ -2026,9 +2026,6 @@ class WanAny2V:
                 print(f"Warning: the latent companion file was not saved: {exc}")
                 latent_file_obj = None
 
-        if chipmunk:
-            self.model.release_chipmunk() # need to add it at every exit when in prod
-
         if chrono_edit:
             if frame_num == 5 :
                 videos = self.vae.decode_to_cpu_uint8(x0, VAE_tile_size)
