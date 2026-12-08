@@ -789,3 +789,146 @@ def test_generate_media_still_wears_its_own_wrappers():
     refusal = wgp._branch_decode_refusal("the test reason")
     assert refusal.startswith("From latent:") and "the test reason" in refusal
 
+
+# ---------------------------------------------------------------------------
+# Flat-family audio orientation (the Ovi [t, 20] state -> [c, t] contract)
+# ---------------------------------------------------------------------------
+
+def _flat_family_sidecar(model_type, base_model_type, video, meta, audio_block,
+                         *, sample_rate, channels, samples, fps):
+    """A one-window sidecar whose audio block is stored exactly as given.
+
+    The audio payload is built under a neutral family so the writer's
+    flat-family normalization cannot touch it: these fixtures stand in for
+    files written before (and after) the normalization, for the slice-side
+    orientation tests.
+    """
+    sidecar = latent_io.build_latent_sidecar(
+        video, meta,
+        app_version="17.17", model_type=model_type, base_model_type=base_model_type,
+        vae_file="vae.safetensors", vae_sha256="aa",
+        vae_z_dim=int(video[0].shape[0]), vae_dtype="float32",
+        width=448, height=256, fps=fps, latent_stride=4, frame_offset=1,
+    )
+    file_obj = dict(sidecar)
+    file_obj.update(latent_io.build_audio_latent_payload(
+        audio_block,
+        [{"window_no": 1, "start_sample": 0, "samples": samples}],
+        app_version="17.17", model_type="", base_model_type="",
+        audio_vae_file="audio.safetensors", audio_vae_sha256="bb",
+        audio_vae_dtype="float32", sample_rate=sample_rate, channels=channels,
+        samples=samples, seed=1, prompt="", steps=10,
+    ))
+    return latent_io.latent_payload(file_obj), latent_io.audio_latent_payload(file_obj)
+
+
+def test_audio_writer_normalizes_flat_blocks():
+    # The writer stores every block in the [c, t] contract: Ovi's [t, 20]
+    # mmaudio state comes back (20, 314) with latent_len 314; a Magi [64, t]
+    # block (its save path already transposes), a neutral-family block and a
+    # square block (ambiguous) pass through unchanged.
+    legacy = torch.randn(314, 20, dtype=torch.float16)
+    entry = latent_io.build_audio_latent_payload(
+        legacy, [{"window_no": 1, "start_sample": 0, "samples": 160667}],
+        app_version="17.17", model_type="ovi_1_1_10s_fastwan", base_model_type="ovi",
+        audio_vae_file="mmaudio/x.safetensors", audio_vae_sha256="aa",
+        audio_vae_dtype="bfloat16", sample_rate=16000, channels=1,
+        samples=160667, seed=1, prompt="", steps=10,
+    )
+    stored_entry = entry[latent_io.LATENT_FORMAT_ID_AUDIO]
+    stored = latent_io.payload_latents(stored_entry)
+    assert stored.shape == (20, 314)
+    assert stored_entry["windows"][0]["latent_len"] == 314
+    torch.testing.assert_close(stored, legacy.t(), rtol=0, atol=0)
+    magi_block = torch.randn(64, 101, dtype=torch.float16)
+    magi_entry = latent_io.build_audio_latent_payload(
+        magi_block, [{"window_no": 1, "start_sample": 0, "samples": 177960}],
+        app_version="17.17", model_type="magi_human", base_model_type="magi_human",
+        audio_vae_file="y.safetensors", audio_vae_sha256="bb",
+        audio_vae_dtype="float32", sample_rate=44100, channels=2,
+        samples=177960, seed=1, prompt="", steps=8,
+    )
+    magi_stored = latent_io.payload_latents(magi_entry[latent_io.LATENT_FORMAT_ID_AUDIO])
+    assert magi_stored.shape == (64, 101)
+    torch.testing.assert_close(magi_stored, magi_block, rtol=0, atol=0)
+    neutral = latent_io.build_audio_latent_payload(
+        legacy, [{"window_no": 1, "start_sample": 0, "samples": 160667}],
+        app_version="17.17", model_type="", base_model_type="",
+        sample_rate=16000, channels=1, samples=160667,
+    )
+    assert latent_io.payload_latents(neutral[latent_io.LATENT_FORMAT_ID_AUDIO]).shape == (314, 20)
+    square = torch.randn(64, 64, dtype=torch.float16)
+    sq_entry = latent_io.build_audio_latent_payload(
+        square, [{"window_no": 1, "start_sample": 0, "samples": 177960}],
+        app_version="17.17", model_type="magi_human", base_model_type="magi_human",
+        sample_rate=44100, channels=2, samples=177960,
+    )
+    assert latent_io.payload_latents(sq_entry[latent_io.LATENT_FORMAT_ID_AUDIO]).shape == (64, 64)
+
+
+def test_ovi_slice_normalizes_legacy_block():
+    # The 2026-12-07 Ovi runs stored the mmaudio state as [t, 20]; the slice
+    # transposes such a legacy block into the [c, t] contract, so t_k reads
+    # the true step count and the column slice cuts time, and the engine's
+    # freeze gate (shape[0] == 20) accepts the prefix.
+    video = [torch.randn(48, 61, 16, 28, dtype=torch.float16)]
+    meta = [{"prompt": "p", "seed": 1, "steps": 10, "denoising_strength": 1.0,
+             "head_trim": 0, "tail_trim": 0, "frame_count": 241}]
+    entry, audio_entry = _flat_family_sidecar(
+        "ovi_1_1_10s_fastwan", "ovi", video, meta,
+        torch.randn(314, 20, dtype=torch.float16),
+        sample_rate=16000, channels=1, samples=160667, fps=24.0,
+    )
+    bp_end = latent_io.branch_point_for_frame(entry, 241)
+    assert bp_end is not None
+    si = latent_io._branch_audio_prefix_slice(audio_entry, entry, bp_end)
+    assert si is not None and si["layout"] == "ovi" and si["t_k"] == 314 and si["tail"]
+    assert si["flat"].shape == (20, 314)
+    prefix = latent_io.ovi_branch_audio_prefix_latents(audio_entry, entry, bp_end)
+    assert prefix is not None and prefix.shape == (20, 314)
+    assert prefix.dim() == 2 and int(prefix.shape[0]) == 20 and 0 < int(prefix.shape[1]) <= 314
+    # A mid-window cut keeps true time: the count is a fraction of the 314
+    # steps, not a slice of the 20 channels.
+    bp_mid = latent_io.branch_point_for_frame(entry, 120)
+    assert bp_mid is not None
+    si_mid = latent_io._branch_audio_prefix_slice(audio_entry, entry, bp_mid)
+    assert si_mid is not None and si_mid["t_k"] == 314
+    assert si_mid["flat"].shape[0] == 20 and 0 < si_mid["flat"].shape[1] < 314
+
+
+def test_ovi_slice_passes_current_block():
+    # A file written after the normalization stores [20, 314]; the slice
+    # passes it through and reads the same true step count.
+    video = [torch.randn(48, 61, 16, 28, dtype=torch.float16)]
+    meta = [{"prompt": "p", "seed": 1, "steps": 10, "denoising_strength": 1.0,
+             "head_trim": 0, "tail_trim": 0, "frame_count": 241}]
+    entry, audio_entry = _flat_family_sidecar(
+        "ovi_1_1_10s_fastwan", "ovi", video, meta,
+        torch.randn(20, 314, dtype=torch.float16),
+        sample_rate=16000, channels=1, samples=160667, fps=24.0,
+    )
+    bp_end = latent_io.branch_point_for_frame(entry, 241)
+    assert bp_end is not None
+    si = latent_io._branch_audio_prefix_slice(audio_entry, entry, bp_end)
+    assert si is not None and si["t_k"] == 314 and si["flat"].shape == (20, 314)
+    prefix = latent_io.ovi_branch_audio_prefix_latents(audio_entry, entry, bp_end)
+    assert prefix is not None and prefix.shape == (20, 314)
+
+
+def test_magi_slice_normalizes_legacy_block():
+    # No Magi sidecar exists (the family has no weights); the safety net is
+    # pinned here: a (t, 64) block transposes into [64, t] and t_k reads the
+    # true step count.
+    video = [torch.randn(48, 26, 16, 28, dtype=torch.float16)]
+    meta = [{"prompt": "p", "seed": 1, "steps": 8, "denoising_strength": 1.0,
+             "head_trim": 0, "tail_trim": 0, "frame_count": 101}]
+    entry, audio_entry = _flat_family_sidecar(
+        "magi_human", "magi_human", video, meta,
+        torch.randn(101, 64, dtype=torch.float16),
+        sample_rate=44100, channels=2, samples=177960, fps=25.0,
+    )
+    bp_end = latent_io.branch_point_for_frame(entry, 101)
+    assert bp_end is not None
+    si = latent_io._branch_audio_prefix_slice(audio_entry, entry, bp_end)
+    assert si is not None and si["layout"] == "magi" and si["t_k"] == 101
+    assert si["flat"].shape == (64, 101)

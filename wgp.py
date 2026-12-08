@@ -8811,18 +8811,17 @@ def generate_media(
                 else:
                     # The linear families store the frozen audio prefix in one
                     # tensor.  The batched mel prefix is [1, c, t, mel], so time
-                    # is the third axis; the flat Ovi / Magi prefixes are the
-                    # model's audio state recorded verbatim and carry time
-                    # FIRST, [t, c] -- the sidecar stores Ovi's block as
-                    # (314, 20), 314 mmaudio steps over 20 channels, and Magi's
-                    # [1, t, 64] state strips to (t, 64).  Read the time axis
-                    # accordingly, so a 2-dim flat prefix neither raises nor
-                    # reports its channel count as the frame count.
+                    # is the third axis; the flat Ovi / Magi prefixes arrive in
+                    # the [c, t] contract -- the writer normalizes the model's
+                    # state at record time and the slice transposes a legacy
+                    # block on read -- so time is the second axis.  Read the
+                    # time axis accordingly, so a 2-dim flat prefix neither
+                    # raises nor reports its channel count as the frame count.
                     if _branch_audio_latents.dim() >= 3:
                         _audio_frames = int(_branch_audio_latents.shape[2])
                     elif _branch_audio_latents.dim() == 2:
-                        # flat [t, c]: time is the first axis, as recorded
-                        _audio_frames = int(_branch_audio_latents.shape[0])
+                        # flat [c, t]: time is the second axis, normalized
+                        _audio_frames = int(_branch_audio_latents.shape[1])
                     else:
                         _audio_frames = 0
                     _branch_audio_note = f", plus its audio prefix of {_audio_frames} latent frames"

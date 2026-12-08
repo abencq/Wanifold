@@ -409,6 +409,25 @@ def build_latent_sidecar(
     return {LATENT_FORMAT_ID: entry}
 
 
+def _flat_audio_latent_channels(model_type, base_model_type):
+    """The channel count of a flat audio layout, 0 for every other family.
+
+    Ovi records the mmaudio VAE's audio state as it is, ``[t, 20]`` with
+    time on dim 0; Magi Human's save path transposes its ``[1, t, 64]``
+    state to ``[64, t]`` before the writer, and the normalization covers
+    both counts as a safety net. Every other family hands a layout with
+    channels already first (the mel families ``[c, t * mel]``, H3
+    ``[2c, t]``), so the writer only adjusts these two.
+    """
+    _model = str(model_type or "")
+    _base = str(base_model_type or "")
+    if _base == "ovi" or _model.startswith("ovi"):
+        return 20
+    if _base.startswith("magi_human") or _model.startswith("magi_human"):
+        return 64
+    return 0
+
+
 def build_audio_latent_payload(
     latents,
     window_metas=None,
@@ -434,25 +453,25 @@ def build_audio_latent_payload(
 ) -> dict:
     """Build the tagged ``wgp_latent/audio/1`` payload for pre-decode audio latents.
 
-    ``latents`` is one tensor per audio window, recorded as the model
-    produced it, in window order, or a single tensor for a single-window
-    job: the mel families hand ``[c, t * mel]``, H3 hands ``[2c, t]``, and
-    the flat Ovi / Magi families hand their own ``[t, c]`` audio state
-    with time on dim 0 (the Ovi block on disk for a 241-frame window is
-    ``(314, 20)``). ``window_metas`` carries the matching per-window
-    metadata (``window_no``, ``start_sample`` — the sample offset of the
-    window in the final audio). The tensors are stacked on dim 1 (shorter
-    windows are zero-padded to the longest one; the per-window
-    ``latent_len`` records ``shape[1]``), which is the time axis for the
-    mel and H3 layouts but the channel axis for the flat blocks — a
-    multi-window flat-family payload therefore concatenates channels and
-    its ``latent_len`` records a channel count. This is the known
-    flat-family orientation mismatch the shared slice and the Ovi / Magi
-    freeze gates also carry; a single-window flat payload still stores its
-    full block on disk.
+    ``latents`` is one tensor per audio window, in window order, or a
+    single tensor for a single-window job: the mel families hand
+    ``[c, t * mel]``, H3 hands ``[2c, t]``, Magi Human hands ``[64, t]``
+    (its save path transposes the model's ``[1, t, 64]`` state), and Ovi
+    hands the mmaudio state as recorded, ``[t, 20]`` with time on dim 0.
+    The writer transposes a flat block whose second axis is the family's
+    channel count into the ``[c, t]`` contract, so every stored block
+    carries time on dim 1. ``window_metas`` carries the matching
+    per-window metadata (``window_no``, ``start_sample`` — the sample
+    offset of the window in the final audio). The tensors are stacked on
+    the time dimension (shorter windows are zero-padded to the longest
+    one; the per-window ``latent_len`` always records the true length),
+    the same layout as the video all-latent entry. A file written before
+    the normalization stores Ovi's blocks as ``[t, 20]``; the branch slice
+    transposes those on read (:func:`_branch_audio_prefix_slice`).
     """
     if isinstance(latents, torch.Tensor):
         latents = [latents]
+    flat_channels = _flat_audio_latent_channels(model_type, base_model_type)
     tensors: list[torch.Tensor] = []
     for item in latents:
         item = item.detach()
@@ -460,6 +479,14 @@ def build_audio_latent_payload(
             item = item[0]
         if item.dim() != 2:
             raise ValueError(f"Expected a [c, t] or [1, c, t] audio latent, got shape {tuple(item.shape)}")
+        if flat_channels and int(item.shape[1]) == flat_channels and int(item.shape[0]) != flat_channels:
+            # A flat-family block in the model's [t, c] orientation (Ovi's
+            # mmaudio state, 20 channels; Magi's 64 is a safety net -- its
+            # save path already transposes). Store the [c, t] contract so
+            # the stacking below lands on time and latent_len records the
+            # true length. A block already in the contract orientation, or
+            # a square block (ambiguous), passes through unchanged.
+            item = item.t()
         tensors.append(item)
     if len(tensors) == 0:
         raise ValueError("An audio latent payload needs at least one window latent")
@@ -685,9 +712,10 @@ def audio_window_specs(entry: dict) -> list[dict]:
     Each spec has ``window_no``, ``start_sample`` (position of the window in
     the final audio, in samples) and ``latents`` (the window's stored block,
     CPU float16, true length: ``[c, t * mel]`` for the mel families,
-    ``[2c, t]`` for H3, ``[t, c]`` for the flat Ovi / Magi blocks). Audio
-    windows are expected to line up one-to-one with the video windows of the
-    companion entry.
+    ``[2c, t]`` for H3, ``[c, t]`` for the flat Ovi / Magi blocks — a file
+    written before the writer's normalization stores Ovi's as ``[t, c]``
+    and the branch slice transposes it on read). Audio windows are expected
+    to line up one-to-one with the video windows of the companion entry.
     """
     if entry.get("format_id") != LATENT_FORMAT_ID_AUDIO:
         return []
@@ -2124,9 +2152,10 @@ def _branch_audio_prefix_slice(audio_entry, video_entry, branch_point, *, bridge
     the bridge it froze, so its block starts ``overlap_decoded`` frames into its window;
     the returned ``origin_frames`` says where the block's first step sits and the splice
     accounts for it. The mel families store ``[c, t * mel]`` and H3
-    ``[2c, t]``; the flat Ovi / Magi families store the model's own ``[t, c]``
-    block with time on dim 0, which this dim-1 grid misreads — see the
-    ``is_mag or is_ovi`` note in the body.
+    ``[2c, t]``; the flat Ovi / Magi families are stored ``[c, t]`` (the
+    writer normalizes Ovi's ``[t, 20]`` state at record time, and this
+    function also transposes a legacy ``[t, c]`` block on read — see the
+    ``is_mag or is_ovi`` note in the body).
 
     Returns ``flat``, ``count``, ``start``, ``end``, ``origin_frames``, ``samples``,
     ``t_k``, ``tail``, ``layout`` and the window's raw ``block``, or None when the sidecar
@@ -2178,22 +2207,23 @@ def _branch_audio_prefix_slice(audio_entry, video_entry, branch_point, *, bridge
         natural_window = h3_video_latent_pixel_frames(full_latents)
     else:
         mel = int(audio_entry.get("mel_bins") or 0)
-        raw_len = int(block.shape[1])
         if is_mag or is_ovi:
-            # Magi Human and Ovi record the model's audio state verbatim,
-            # so their blocks are [t, 64] / [t, 20] with time on dim 0
-            # (Ovi's block on disk is (314, 20) for a 241-frame window).
-            # The grid below assumes time on dim 1, so for these two
-            # families t_k reads the channel count and the column slice
-            # cuts channels: a window-end cut returns the whole block, a
-            # mid-window cut drops channels instead of time. This is the
-            # known flat-family orientation mismatch (the Ovi engine and
-            # the Magi model freeze gates expect [c, t] and reject these
-            # blocks); fixing it is a separate task.
+            # Magi Human and Ovi hand the writer the model's audio state;
+            # the writer stores it in the [c, t] contract (time on dim 1).
+            # A legacy Ovi block written before that normalization is the
+            # model's [t, 20] state -- (314, 20) for the 241-frame window
+            # on disk -- so transpose a block whose second axis is the
+            # family's channel count into the contract and let the dim-1
+            # grid below read true time. Current files pass through
+            # unchanged, and a square block (ambiguous) passes through too.
             if block.dim() != 2:
                 return None
-            t_k = raw_len
+            _flat_channels = 64 if is_mag else 20
+            if int(block.shape[1]) == _flat_channels and int(block.shape[0]) != _flat_channels:
+                block = block.t()
+            t_k = int(block.shape[1])
         else:
+            raw_len = int(block.shape[1])
             if mel <= 0 or raw_len < mel or raw_len % mel != 0:
                 return None
             t_k = raw_len // mel
@@ -2360,26 +2390,27 @@ def magi_branch_audio_prefix_latents(audio_entry, video_entry, branch_point):
     frozen audio prefix.
 
     Magi's audio state is ``[1, t, 64]`` (one 64-channel latent per pixel
-    frame) and the writer records it verbatim, so the sidecar block is
-    ``[t, 64]`` with time on dim 0 — inferred from the model state and the
-    writer path; no Magi sidecar exists yet (the family has no weights).
-    This is the flat-layout companion of
-    :func:`h3_branch_audio_prefix_latents` over the same shared
-    time-ratio splice (:func:`_branch_audio_prefix_slice`). Because the
-    shared splice assumes time on dim 1, it reads this layout's channel
-    count as its step count and cuts the channel axis: a window-end cut
-    returns the whole block, a mid-window cut drops channels instead of
-    time — the known flat-family orientation mismatch. The model's freeze
-    gate (``shape[0] == 64``) expects ``[64, t]`` and rejects ``(t, N)``
-    for N ≠ 64, so the branch prefix does not freeze as things stand.
+    frame); its save path transposes it to ``[64, t]`` before the writer,
+    so a Magi sidecar block is already in the ``[c, t]`` contract and the
+    model's freeze gate (``shape[0] == 64``) receives it and freezes it at
+    the head of the head window's audio tensor. No Magi sidecar exists to
+    inspect (the family has no weights); the writer and slice
+    normalization cover a ``(t, 64)`` block as a safety net. This is the
+    flat-layout companion of :func:`h3_branch_audio_prefix_latents` over
+    the same shared time-ratio splice (:func:`_branch_audio_prefix_slice`):
+    the kept length follows the resolved cut (with the cut inside the
+    window the prefix is the head of the block, with the cut at the
+    window's committed end it is the block's committed tail), measured
+    with the sidecar's recorded duration (the block's ``samples`` at the
+    entry's ``sample_rate`` against ``length / fps``).
 
     ``audio_entry``/``video_entry`` are the sidecar's
     ``wgp_latent/audio/1`` and ``wgp_latent/1`` entries; ``branch_point``
     is the dict returned by :func:`branch_point_for_frame` for the video
-    entry. Returns the sidecar's flat block sliced on dim 1, or ``None``
-    when the sidecar carries no usable audio for the branch point (no
-    audio entry, no window block, a malformed block shape, or a degenerate
-    slice).
+    entry. Returns the sidecar's block sliced on the time axis, or
+    ``None`` when the sidecar carries no usable audio for the branch point
+    (no audio entry, no window block, a malformed block shape, or a
+    degenerate slice).
     """
     if not isinstance(branch_point, dict) or not isinstance(audio_entry, dict) or not isinstance(video_entry, dict):
         return None
@@ -2395,28 +2426,28 @@ def ovi_branch_audio_prefix_latents(audio_entry, video_entry, branch_point):
     """The sidecar's kept Ovi audio latent run, as the branch job's frozen
     audio prefix.
 
-    Ovi records the mmaudio VAE's audio state verbatim, so the sidecar
-    block is ``[t, 20]`` with time on dim 0 — the 20-channel 16 kHz mono
-    latent, one row per mmaudio step (the block on disk for a 241-frame
-    window is ``(314, 20)``, its ``latent_len`` recording 20). This is the
-    flat-layout companion of :func:`magi_branch_audio_prefix_latents` over
-    the same shared time-ratio splice
-    (:func:`_branch_audio_prefix_slice`). Because the shared splice assumes
-    time on dim 1, it reads this layout's channel count as its step count
-    and cuts the channel axis: a window-end cut returns the whole block, a
-    mid-window cut drops channels instead of time — the known flat-family
-    orientation mismatch. The fusion engine's freeze gate (``shape[0] ==
-    20``) expects ``[c, t]`` and rejects the ``(314, 20)`` block it is
-    handed, logging the mismatch, so a ``full_freeze`` branch runs without
-    the frozen prefix.
+    Ovi records the mmaudio VAE's audio state as it is, so its save path
+    hands the writer a ``[t, 20]`` block with time on dim 0 (the
+    20-channel 16 kHz mono latent, one row per mmaudio step; the blocks on
+    disk from the 2026-12-07 runs are ``(314, 20)`` for a 241-frame
+    window). The writer normalizes it into the ``[c, t]`` contract at
+    record time, so a current sidecar block is ``(20, 314)`` with
+    ``latent_len`` 314, and the slice transposes a legacy ``(314, 20)``
+    block on read (:func:`_branch_audio_prefix_slice`) — the kept length
+    follows the resolved cut, measured with the sidecar's recorded
+    duration (the block's ``samples`` at the entry's ``sample_rate``
+    against ``length / fps``). The fusion engine's freeze gate
+    (``shape[0] == 20``) receives the ``[c, t]`` prefix, transposes it to
+    the engine's ``[t, 20]`` audio state and freezes it at the head of the
+    head window's audio tensor.
 
     ``audio_entry``/``video_entry`` are the sidecar's
     ``wgp_latent/audio/1`` and ``wgp_latent/1`` entries; ``branch_point``
     is the dict returned by :func:`branch_point_for_frame` for the video
-    entry. Returns the sidecar's flat block sliced on dim 1, or ``None``
-    when the sidecar carries no usable audio for the branch point (no
-    audio entry, no window block, a malformed block shape, or a degenerate
-    slice).
+    entry. Returns the sidecar's block sliced on the time axis, or
+    ``None`` when the sidecar carries no usable audio for the branch point
+    (no audio entry, no window block, a malformed block shape, or a
+    degenerate slice).
     """
     if not isinstance(branch_point, dict) or not isinstance(audio_entry, dict) or not isinstance(video_entry, dict):
         return None
