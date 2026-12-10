@@ -114,9 +114,10 @@ def test_effective_save_latents(choice, default, expected):
 @requires_wgp
 def test_settings_version():
     # On the local working branch the version tracks main's baseline
-    # (2.79, then 2.81 with the v18.21 merge): the one-time bump is carried by the feature
+    # (2.79, then 2.81 with the v18.21 merge and 2.84 with the upstream
+    # vidu-s3/ideogram merge): the one-time bump is carried by the feature
     # commit of the PR, so that the PR is a single bump from main.
-    assert wgp.settings_version in (2.79, 2.80, 2.81, 2.82, 2.83)
+    assert wgp.settings_version in (2.79, 2.80, 2.81, 2.82, 2.83, 2.84)
 
 
 @requires_wgp
