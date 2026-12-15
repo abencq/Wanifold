@@ -23,6 +23,7 @@ from ..layers.layernorm import RMSNorm
 from ..layers.linear import ColumnParallelLinear, RowParallelLinear
 from ..layers.moe import routed_experts, softmax_topk
 from ..layers.ngram_table import QUEUED_ROWS
+from ..engine.draft_sources import WIDE_ROWS
 from ..utils.context import get_context
 from . import gdn_ref
 from .base import LMEngineModel, OutputStage, last_rows
@@ -43,7 +44,7 @@ except ImportError:
 DRAFT = "draft" not in os.environ.get("WGP_FN_DISABLE", "").split(",")  # the drafter's norm of the target's streams, one per stream
 SHARED_BESIDE = "shared_beside" not in os.environ.get("WGP_FN_DISABLE", "").split(",")  # the shared expert of a decoding pass computed while the CPU computes the routed experts out of VRAM, until the switches go
 FUSED_HC = hc_kernels is not None and "hc" not in os.environ.get("WGP_FN_DISABLE", "").split(",")  # validated: a switch for the comparisons of the other work under way
-STATE_RING = 32  # the token ids and convolution inputs of the n-gram layer, by position: a verification pass and its history
+STATE_RING = 256 if WIDE_ROWS else 32  # the token ids and convolution inputs of the n-gram layer, by position: a verification pass and its history (a wide copy window's 128 rows and 9 before them)
 PLE_SLOT = 2  # the side stream of the n-gram layer's rows queued ahead (layers.branches: the layers' own branches use the first ones)
 PROMPT_CHUNKS = (32768, 24576, 16384, 12288, 8192, 6144, 4096, 3072, 2048, 1024)  # the prompt chunks to choose from
 PROMPT_BYTES_PER_TOKEN = 340 << 10  # VRAM of a prompt pass per token: streams, activations, the routed experts' rows
@@ -460,7 +461,8 @@ class Qwen4ExpPLE(nn.Module):
     def _key_value(self, ids, sequence, tokens, device):
         """The key and value projections of the tokens' n-gram rows. Nothing of the streams is read: a short pass queues them beside the layers before this one (ahead)."""
         context = self._token_context(ids, sequence)
-        rows = self.table.queue_embed(context) if (tokens <= QUEUED_ROWS or get_context().real_rows is not None) and device.type == "cuda" else self.table.embed(context, device)  # (a padded pass: a graph)
+        engine = get_context()
+        rows = self.table.queue_embed(context) if (tokens <= QUEUED_ROWS or engine.real_rows is not None or engine.speculative_verify) and device.type == "cuda" else self.table.embed(context, device)  # (a padded pass, a wide copy window: a graph)
         rows = rows.to(torch.bfloat16 if self.key is None else self.key.weight.dtype).contiguous()
         tensors = lm_parts.registered(self, ("key_codes", "key_scales", "value_codes", "value_scales")) if (lm_parts.serves(rows) or lm_parts.serves_rows(rows)) and rows.dtype == torch.bfloat16 else None
         if tensors is not None:  # its key and value projections on the LM decoding parts (BF16 outputs)
@@ -888,15 +890,14 @@ class Qwen4ExpForCausalLM(LMEngineModel):
                 weights = (hc.down.weight, hc.up.weight) + (() if hc.inject is None else (hc.inject.weight,))
                 if all(hc_kernels.gguf_rows.ggml_type(weight) in hc_kernels.gguf_rows.TYPES for weight in weights) and triton_dtype_supported(device, hc.down.weight.dtype):
                     hc_kernels.launch_plan(hc.down.weight, hc.up.weight, None if hc.inject is None else hc.inject.weight, hc.streams, hc.hidden, device)
-        from shared.qtypes import gguf
         for moe in (module for module in self.modules() if isinstance(module, Qwen4ExpMoE)):
             if FUSED_HC and device.type == "cuda" and moe.router is not None and moe.router.weight.dtype in (torch.float32, torch.bfloat16, torch.float16):
                 hc_kernels.router_plan(moe.router.weight, device)
             experts = moe.experts
-            types = tuple(int(t) for t in experts.blocks) if experts.blocks is not None and experts.format.name == "gguf" else None  # set once the bank's GGUF tensors are loaded
-            if device.type == "cuda" and types is not None and gguf.GgufExperts._precise_rows(types):
-                from shared.kernels import routed_precise
-                routed_precise.warps(types, experts.hidden, experts.intermediate, moe.top_k, device)
+            if device.type == "cuda" and experts.blocks is not None:
+                prepare = getattr(experts.format, "prepare_kernel_plans", None)
+                if prepare is not None:
+                    prepare(experts, moe.top_k, device)
 
     def lm_engine_read_ahead(self, token_ids, start, stop):
         """The tokens [start, stop) of token_ids are the next pass of a prompt: what a layer reads from a drive for them is read now."""
@@ -920,6 +921,22 @@ class Qwen4ExpForCausalLM(LMEngineModel):
     def lm_engine_prompt_graph_ready(self):
         """Whether a short prompt pass may replay its graph now: every expert in VRAM (a graph streams nothing)."""
         return all(bool(block.moe.experts.resident_flags.all()) for block in self.blk)
+
+    @property
+    def lm_engine_wide_rows(self):
+        """The rows of the copy windows wider than the drafter's it verifies (draft_sources.WIDE_ROWS): on the LM decoding parts and the fused attention kernels, every
+        Gated DeltaNet layer on the reference's kernels (gdn_ref keeps and replays a wide window's states)."""
+        return WIDE_ROWS if self._lm_engine_parts and fused_kernels is not None and all(block._gdn_ref for block in self.blk if block.layer_type != "full_attention") else ()
+
+    def lm_engine_wide_ready(self):
+        """Whether a wide copy window may run now: every expert in VRAM, as for a prompt graph (it runs the rows of a prompt)."""
+        return self.lm_engine_prompt_graph_ready()
+
+    def lm_engine_prepare_wide(self, rows, device):
+        gdn_ref.prepare_wide(self, rows, device)
+
+    def lm_engine_commit_wide(self, processed, rows):
+        gdn_ref.commit_wide(self, processed, rows)
 
     def lm_engine_prompt_forward(self, input_ids, positions, outputs, real, draft_features=None):
         """A padded short prompt pass (a cuda_graphs.run stage of ModelRunner._prompt_graph_pass): its streams into outputs, a block drafter's features of its rows
@@ -945,7 +962,7 @@ class Qwen4ExpForCausalLM(LMEngineModel):
             with pdl.rows(tokens):
                 return self._forward_with_taps(carry[0], cos[0], sin[0], sequence, None if input_ids is None else input_ids[0])
         # MMGP: inside a graph scope, each run of blocks kept in VRAM is one graph, the streamed blocks go through their hooks
-        if tokens <= QUEUED_ROWS or torch.cuda.is_current_stream_capturing():
+        if tokens <= QUEUED_ROWS or torch.cuda.is_current_stream_capturing() or get_context().speculative_verify:  # (a wide copy window: experts in VRAM, no prompt progress)
             with pdl.rows(tokens):
                 (state,) = cuda_graphs.run_blocks(self, self.blk, self._run_block, carry, cos[0], sin[0], sequence, None if input_ids is None else input_ids[0])
         else:
@@ -958,7 +975,7 @@ class Qwen4ExpForCausalLM(LMEngineModel):
         convention: target layer L is the input of layer L + 1; measured on Qwen4's DFlash2: 4.7-5.0 tokens per pass against 3.2-4.0 for the streams' mean)."""
         tokens, taps = state.shape[1], []
         tapped = {layer + 1 for layer in self.mtp.target_layer_ids}
-        streaming = tokens > QUEUED_ROWS and not torch.cuda.is_current_stream_capturing()
+        streaming = tokens > QUEUED_ROWS and not torch.cuda.is_current_stream_capturing() and not get_context().speculative_verify
         for block in self.blk[1:]:  # (a first layer's n-gram rows have no layer to run beside)
             if block.ple is not None:
                 block.ple.ahead(block._owner, state, ids, sequence)

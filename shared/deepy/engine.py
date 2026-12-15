@@ -32,6 +32,7 @@ from shared.utils.utils import get_video_info
 from shared.utils.media_settings import read_media_settings
 from shared.utils.virtual_media import VIEW_FOLDER, parse_virtual_media_path, read_view, write_view
 from shared.deepy.config import (
+    LocalEngine,
     DEEPY_AUTO_CANCEL_QUEUE_TASKS_DEFAULT,
     DEEPY_AUTO_CANCEL_QUEUE_TASKS_KEY,
     DEEPY_COMPACTION_SUMMARIZE_MIN_TOKENS,
@@ -60,7 +61,7 @@ from shared.deepy import DEFAULT_COMPACTION_PROMPT as ASSISTANT_COMPACTION_PROMP
 from shared.deepy.debug_bootstrap import capture_external_logs
 from shared import extra_settings
 from shared.deepy import advanced_transcription as deepy_advanced_transcription
-from shared.deepy import filesystem as deepy_filesystem, image_channels as deepy_image_channels, long_text as deepy_long_text, media_registry, session_store, tool_settings as deepy_tool_settings, transcription as deepy_transcription, ui_settings as deepy_ui_settings, video_tools as deepy_video_tools, vision as deepy_vision
+from shared.deepy import filesystem as deepy_filesystem, image_channels as deepy_image_channels, long_text as deepy_long_text, media_registry, memory as deepy_memory, session_store, tool_settings as deepy_tool_settings, transcription as deepy_transcription, ui_settings as deepy_ui_settings, video_tools as deepy_video_tools, vision as deepy_vision
 from shared.deepy.paged_files import list_directory_page
 from shared.deepy.tool_aliases import canonical_arguments
 from shared.deepy.zero_catalog import ZERO_DIRECT, ZERO_DIRECT_TEXT, ZERO_TOOL_PARAMETERS, ZERO_TOOLBOX_DESCRIPTION, ZERO_TOOLBOX_NOTES, ZERO_TOOLBOX_SUMMARIES, ZERO_TOOLBOX_SYNONYMS, check_zero_catalog
@@ -559,6 +560,9 @@ class AssistantSessionState:
     gallery_workspace_id: str = ""
     plugin_instructions: str = ""  # a plugin job's instructions, added to Deepy Prime's system prompt for the job only
     plugin_thinking: bool = True  # a plugin job's requests think first (its run(thinking=...)); the user's always do
+    plugin_engine: LocalEngine | None = None  # transient, never a saved session or server preference
+    plugin_timings: Any = field(default=None, repr=False)  # the active job's bounded timing history, never text or token IDs
+    shared_memory: bool | str = True  # Prime's notes kept across sessions: the user's (True, when enabled), none, or a plugin job's own folder (its run(shared_memory=...))
     assistant_name: str = ""  # the session's own name and personality (saved with it), instead of Deepy's: see controller._build_session_system_prompt
     assistant_persona: str = ""
     session_environment: dict[str, Any] = field(default_factory=dict)
@@ -2595,16 +2599,16 @@ class DeepyZeroTools:
         return {**task, "custom_guide": str(record["path"])}, None
 
     def _get_video_output_settings(self) -> tuple[str, str]:
-        server_config = self._server_config()
-        return str(server_config.get("video_output_codec", "libx264_8") or "libx264_8"), str(server_config.get("video_container", "mp4") or "mp4")
+        from shared.utils.video_codecs import video_output_settings
+        return video_output_settings(self._server_config())[:2]
 
     def _get_standalone_audio_output_codec(self) -> str:
         server_config = self._server_config()
         return str(server_config.get("audio_stand_alone_output_codec", "wav") or "wav")
 
     def _get_video_audio_output_codec(self) -> str:
-        server_config = self._server_config()
-        return str(server_config.get("audio_output_codec", "aac_128") or "aac_128")
+        from shared.utils.video_codecs import video_output_settings
+        return video_output_settings(self._server_config())[2]
 
     def _resolve_image_media(self, media_id: str, parameter_name: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         media_id = str(media_id or "").strip()
@@ -7099,6 +7103,9 @@ class AssistantEngine:
         elapsed = max(0.0, float(elapsed_seconds or 0.0))
         if tokens <= 0 or elapsed <= 0.0:
             return
+        if self.session.plugin_timings is not None:
+            end = time.perf_counter()
+            self.session.plugin_timings.append(("prefill", end - elapsed, end, tokens))
         self.session.prefill_speed_window.add(tokens, elapsed)
 
     def _record_generation_metrics(self, token_count: int, elapsed_seconds: float) -> None:
@@ -8540,7 +8547,7 @@ class AssistantEngine:
             corrective_prompts.append(_COMPACTION_EMPTY_SUMMARY_RETRY)
         if corrective_too_long:
             corrective_prompts.append(_COMPACTION_TOO_LONG_RETRY)
-        compaction_prompt = "\n\n".join([ASSISTANT_COMPACTION_PROMPT, *corrective_prompts, *_compaction_budget_note(max_new_tokens)])
+        compaction_prompt = "\n\n".join([ASSISTANT_COMPACTION_PROMPT, *deepy_memory.compaction_note(self.session.file_access_policy), *corrective_prompts, *_compaction_budget_note(max_new_tokens)])
         self._compaction_thinking_enabled = normalize_deepy_compaction_thinking(get_deepy_config_value(DEEPY_COMPACTION_THINKING_KEY, DEEPY_COMPACTION_THINKING_DEFAULT))
         try:
             instruction_suffix = render_text_user_turn_suffix(self.runtime.tokenizer, compaction_prompt, thinking_enabled=self._compaction_thinking_enabled)
@@ -8585,7 +8592,7 @@ class AssistantEngine:
             active_prompt = f"{active_prompt}\n\n{_COMPACTION_EMPTY_SUMMARY_RETRY}"
         if corrective_too_long:
             active_prompt = f"{active_prompt}\n\n{_COMPACTION_TOO_LONG_RETRY}"
-        active_prompt = "\n\n".join([active_prompt, *([_COMPACTION_REQUEST_KEPT_NOTE] if request_kept else []), *_compaction_budget_note(max_new_tokens)])
+        active_prompt = "\n\n".join([active_prompt, *deepy_memory.compaction_note(self.session.file_access_policy), *([_COMPACTION_REQUEST_KEPT_NOTE] if request_kept else []), *_compaction_budget_note(max_new_tokens)])
         self._compaction_thinking_enabled = normalize_deepy_compaction_thinking(get_deepy_config_value(DEEPY_COMPACTION_THINKING_KEY, DEEPY_COMPACTION_THINKING_DEFAULT))
         try:
             source_tokens = (
@@ -8757,6 +8764,7 @@ class AssistantEngine:
                     "This summary is the authoritative working state: preserve its important findings, continue from its remaining work, and do not repeat completed actions unless they are marked failed or uncertain, their result is unavailable, a later step requires rerunning them, or the user explicitly asks; do not try a listed dead end again the same way unless the user asks.\n\n"
                     f"{str(summary or '').strip()}\n"
                     "</deepy_conversation_summary>"
+                    f"{deepy_memory.compaction_block(self.session.file_access_policy)}"  # the memory notes, listed again once the context is compacted
                 ),
             },
         ]
@@ -9660,6 +9668,9 @@ class AssistantEngine:
             tool_policy = self.tool_box.get_tool_policy(tool_name, arguments)
             self._set_status("Python" if tool_name == "wangp_python" else tool_label.rstrip(".…") + "...", kind="tool")  # a script's title stays on its card, its progress follows "Python"; a shortened label already ends with an ellipsis
             if tool_policy.get("pause_runtime", True):
+                if tool_policy.get("pause_reason") == "light_job" and not self._gpu_acquired:
+                    self._acquire_runtime()  # written with an earlier call that sent Deepy out of VRAM: back first, then parked while the job runs, as
+                    # when the calls come one by one (Deepy loaded to write the second one): the next request finds it in VRAM
                 self._pause_runtime(pause_reason=tool_policy.get("pause_reason", "tool"))
             self._active_tool_context = (message_id, tool_id)
             result = self.tool_box.call(tool_name, arguments)
@@ -10374,6 +10385,7 @@ class AssistantEngine:
                                     "resume_action": resume_action,
                                 },
                             }, pass_number=model_passes + 1)
+                        action_started = time.perf_counter()
                         result = self.runtime.generate_action(
                             phase=action_phase,
                             seed=current_seed,
@@ -10391,6 +10403,8 @@ class AssistantEngine:
                             remaining_action_tokens=remaining_action_tokens,
                             resume_action=resume_action,
                         )
+                        if self.session.plugin_timings is not None:
+                            self.session.plugin_timings.append((action_phase, action_started, time.perf_counter(), result.token_count))
                     finally:
                         finish_assistant_thought(self.session)
                         self._finish_stream_pass(None if result is None else result.token_count)
@@ -10481,7 +10495,9 @@ class AssistantEngine:
                     self._append_tool_message({"status": "error", "error_type": "answer_repetition", "error": "Your answer kept repeating the same text: it was cut after one copy.",
                                                "runtime_update": "Do not write that text again. Continue the user's task from where it stands, in plain words."})
                     checkpoint_assistant_turn(self.session)
-                    self._canonicalize_context(sync_runtime="record_only")
+                    # The live sequence still contains the discarded repetitions. Rewind the cache and keep the
+                    # shortened answer and warning pending, even on a first turn with no saved prefix.
+                    self._restore_turn_start_snapshot(preserve_current_turn_messages=True)
                     self._append_loop_runtime_update("The answer kept repeating the same text: it was cut, and Deepy goes on with the task.")
                     self._reset_action_stream_state()
                     action_phase = "thought" if self.thinking_enabled else "statement"

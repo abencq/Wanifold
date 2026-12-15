@@ -6,6 +6,7 @@ import time
 from contextlib import ExitStack
 from pathlib import Path
 
+import numpy as np
 import soundfile as sf
 import torch
 from safetensors.torch import load_file
@@ -18,7 +19,7 @@ from shared.utils.speech_dialogue import SPEAKER_LINE_PATTERN, parse_dialogue
 from .codec import DecoderStream
 from .loading import CONFIG, load_decoder, load_lm, load_speaker_encoder
 from .lm import GenerationCancelled
-from .prompt import CUE_MARKER, TextEncoder, condition_bucket, prompt_rows, split_cues, undelay
+from .prompt import CUE_MARKER, PAUSE_MARKER_RE, TextEncoder, condition_bucket, prompt_rows, split_cues, undelay
 from .sampler import FrameSampler, Sampling
 from .steering import Steering, cue_values, doses, is_raw, parse_controls
 from .voices import DEFAULT_VOICE, VOICES
@@ -120,7 +121,7 @@ class Zonos3Pipeline:
             return None
         return stretches
 
-    def _generate_codes(self, rows, speaker, speaker_row, conditions, max_frames, sampling, seed, callback, offset, total, part, stretches=None, text=None, stream=None):
+    def _generate_codes(self, rows, speaker, speaker_row, conditions, max_frames, sampling, seed, callback, offset, total, part, stretches=None, text=None, stream=None, alignment=None):
         """Generated delayed rows [n, n_codebooks] (CPU) and the end-of-speech frame among them (None: the budget ran out). stretches:
         the steering of the take (see _stretches), added on the generated frames (the prompt is not steered); with inline cues, text =
         (first text row, text rows, language): each cue starts once the model reads its words. stream: a _TakeStream given each row."""
@@ -215,8 +216,11 @@ class Zonos3Pipeline:
                     done.synchronize()
                 codes = host.tolist()
                 if cued:
+                    previous_reading = reading
                     readings.append(codes.pop())
                     reading = max(reading, min(sorted(readings[-READ_SMOOTH:])[len(readings[-READ_SMOOTH:]) // 2], reading + 1))
+                    if alignment is not None and reading > previous_reading:
+                        alignment(step, reading)
                     onsets = [step + 1 + RAMP_FRAMES if onset is None and reading >= anchor - READ_LEAD else onset for onset, anchor in zip(onsets, anchors)]
                 produced = step + 1
                 if eos is None and self.eoa in codes:
@@ -271,19 +275,23 @@ class Zonos3Pipeline:
         return self._level(torch.cat(parts))
 
     def _level(self, audio):
-        """The output gain, then a soft limiter above -1 dBFS: slope 1 at the knee, bounded by full scale (sample by sample)."""
-        audio = audio * self.gain
-        over = audio.abs() > self.limit
-        audio[over] = audio[over].sign() * (self.limit + (1 - self.limit) * torch.tanh((audio[over].abs() - self.limit) / (1 - self.limit)))
-        return audio
+        """The output gain, then a soft limiter above -1 dBFS: slope 1 at the knee, bounded by full scale (sample by sample). In NumPy, on this
+        thread: PyTorch's masked indexing wakes its CPU threads (which then spin) at every streamed piece."""
+        gain, limit, span = np.float32(self.gain), np.float32(self.limit), np.float32(1 - self.limit)
+        audio = audio.numpy() * gain
+        over = np.abs(audio) > limit
+        audio[over] = np.sign(audio[over]) * (limit + span * np.tanh((np.abs(audio[over]) - limit) / span))
+        return torch.from_numpy(audio)
 
     @torch.inference_mode()
     @generation_progress
     def generate(self, input_prompt, *, alt_prompt="", audio_guide=None, audio_guide2=None, audio_guide3=None, audio_prompt_type="",
                  duration_seconds=60, pause_seconds=0.3, temperature=0.75, top_k=80, top_p=0.69, seed=-1, VAE_tile_size=0, custom_settings=None,
-                 callback=None, audio_stream=None, **kwargs):
+                 callback=None, audio_stream=None, on_reading=None, **kwargs):
         """audio_stream: a callable given the audio as it is decoded (float32 CPU tensors at sample_rate, STREAM_FRAMES frames at a
-        time, the pauses between turns included), whose concatenation is the returned audio."""
+        time, the pauses between turns included), whose concatenation is the returned audio. on_reading, for
+        a cued take, receives (audio time in seconds, normalized text, character offset) as the existing cue
+        probe advances. These are attention estimates, not forced alignment."""
         self._interrupt = self._early_stop = False
         settings = custom_settings or {}
         language = settings.get("language", "en_us")
@@ -322,23 +330,37 @@ class Zonos3Pipeline:
                         if audio_stream is not None:
                             audio_stream(pause)
                     stream = None if audio_stream is None else _TakeStream(self, rows[len(rows) - silence:], audio_stream)
+                    alignment = None
+                    if on_reading is not None and stretches and len(stretches) > 1:
+                        # Reuse the cue probe. No extra GPU operations, synchronization or graph variants.
+                        plain = spoken.replace(CUE_MARKER, "")
+                        starts, pos = [0], 0  # BOS, BPE tokens with one token for each pause, EOS
+                        for pause_marker in PAUSE_MARKER_RE.finditer(plain):
+                            starts.extend(pos + a for a, _ in self.text.tokenizer.encode(plain[pos:pause_marker.start()], add_special_tokens=False).offsets)
+                            starts.append(pause_marker.start())
+                            pos = pause_marker.end()
+                        starts.extend(pos + a for a, _ in self.text.tokenizer.encode(plain[pos:], add_special_tokens=False).offsets)
+                        starts.append(len(plain))
+                        plain = PAUSE_MARKER_RE.sub(" ", plain)
+                        if len(starts) == length:
+                            base = sum(len(chunk) for chunk in audio) / self.sample_rate
+                            def alignment(step, token):
+                                on_reading(base + (silence + step) * self.hop / self.sample_rate, plain, starts[token])
+
                     generated, eos = self._generate_codes(rows, embedding, speaker_row, conditions, max_frames - produced, sampling, seed + index - 1,
-                                                          callback, produced, max_frames, part, stretches, (len(rows) - silence - length, length, language), stream)
+                                                          callback, produced, max_frames, part, stretches, (len(rows) - silence - length, length, language), stream, alignment)
                     self.release_caches()
                     audio.append(self._decode(rows[len(rows) - silence:], generated, eos, tile) if stream is None else stream.finish(eos))
                     produced += len(audio[-1]) // self.hop
                     if self._early_stop or produced >= max_frames:
                         break
-                audio = torch.cat(audio)
+                audio = torch.from_numpy(np.concatenate([part.numpy() for part in audio]))  # (NumPy, one thread: PyTorch's CPU threads spin after a large CPU operation)
                 if audio.numel() == 0:
                     return None
-                if not torch.isfinite(audio).all():
+                if not np.isfinite(audio.numpy()).all():
                     raise FloatingPointError("ZONOS3 decoded non-finite audio")
                 return {"x": audio[None], "audio_sampling_rate": self.sample_rate}
-        except GenerationCancelled as error:
-            import os, traceback  # TEMP-TRACE
-            if os.environ.get("WANGP_AVATAR_TRACE"):
-                tqdm.write(f"[TEMP ZONOS cancelled] interrupt={self._interrupt} early={self._early_stop} at " + " <- ".join(f"{frame.name}:{frame.lineno}" for frame in traceback.extract_tb(error.__traceback__)[::-1][:6]))
+        except GenerationCancelled:
             return None
         finally:
             self.release_caches()
@@ -387,7 +409,7 @@ class _TakeStream:
         if target > self.pushed:
             self._push(target)
         self._emit(self.decoder.finish())
-        return torch.cat(self.parts)
+        return torch.from_numpy(np.concatenate([part.numpy() for part in self.parts]))
 
 
 DEFAULT_CONDITIONING = "prefix"

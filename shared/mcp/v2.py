@@ -569,8 +569,13 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
         if result["general_properties_active"]:
             result["notes"] = "These settings already include the active general_properties; apply the user's explicit values last."
         model_type, model_def = result["settings"]["model_type"], session.get_model_def(result["settings"]["model_type"])
-        for property_name, route in (("infos", "input_guidance"), ("prompt_infos", "prompt_guidance")):  # the model's own help, as wangp_model defaults routes it
-            if model_def.get(f"deepy_{property_name}", model_def.get(property_name)) if agent_help else model_def.get(property_name):
+        for property_name, route in (("infos", "input_guidance"), ("prompt_infos", "prompt_guidance")):
+            key = f"deepy_{property_name}" if agent_help and f"deepy_{property_name}" in model_def else property_name
+            if not model_def.get(key):
+                continue
+            if extended and key == "deepy_prompt_infos":
+                result["prompt_infos"] = model_def[key]
+            else:
                 result[route] = f'wangp_model(model_type="{model_type}", action="definition", arguments={{"property": "{property_name}"}})'
         return result
 
@@ -589,7 +594,7 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
         return {**result, **template_names(tool_id, records)}
 
     if extended:
-        template_help = "Deepy's reusable generation recipes by task (image, video, speech, music, 3D, worlds): browse them and read their full settings, including the user's configured defaults."
+        template_help = "Browse Deepy's generation recipes by task. Read the configured default or a named template for its settings and the model's compact prompt_infos when available."
         template_parameters = {"type": "object", "properties": {
             "task": {"type": "string", "enum": list(DEEPY_USAGES), "description": "; ".join(f"{name}: {usage}" for name, usage in DEEPY_USAGES.items())},
             "template": {"type": "string", "minLength": 1, "description": "A template name, or default for the configured default."},
@@ -793,7 +798,9 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
         identity = python_sandbox.apps.manifest_identity(target) if apps_on else None
         if apps_on and action == "write_text" and arguments.get("mode", "create") == "create" and (identity is not None or python_sandbox.apps.is_starter(target)):
             arguments["mode"] = "overwrite"  # a starter file nobody changed, or the app's manifest (its id and version are kept): replacing loses nothing
-        result = run_io(action, dict(arguments))
+        from shared.deepy.memory import checked_write
+        with checked_write(policy, action, arguments):  # a note of Deepy Prime's memory keeps its format
+            result = run_io(action, dict(arguments))
         if apps_on:
             python_sandbox.apps.restore_identity(target, identity)
             if identity is not None and (problem := python_sandbox.apps.manifest_problem(target)):

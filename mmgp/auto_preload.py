@@ -2,6 +2,7 @@
 """Automatic VRAM preload of the models processed block by block (offload.all / offload.profile(..., autoPreload=True or a dict)):
 each such model keeps in VRAM as many of its blocks as the VRAM left by its current workload allows, instead of a fixed preload. Needs the
 MMGP Optimized VRAM Allocator (mmgp.allocator)."""
+import collections
 import dataclasses
 import os
 import threading
@@ -43,6 +44,11 @@ RECORD_FIRST_PASS = os.environ.get("MMGP_RECORD_FIRST_PASS", "1") != "0"  # comp
 LM_AHEAD = os.environ.get("MMGP_LM_AHEAD", "1") != "0"  # switch, with OPTIMISTIC: 0: the language model decoders (passes of a token, stages of several blocks) keep the planning
 # before it (their budget's preload until measured)
 LARGE_BLOCK, LARGE_SHARE = 1.3, 0.25  # OPTIMISTIC: tower blocks this much larger than the median, if they weigh less than this share of the towers, are the first to keep
+# a model with CUDA graphs plans beside the most VRAM the other models held at the start of its last HELD_CYCLES cycles: a block that leaves
+# VRAM comes back on new tensors, whose graphs are captured again, so a share of VRAM that comes and goes between its passes (the voice, a
+# refiner and a decoder taking turns with a live avatar's backbone: its plan swung between 14 and 18 of 26 blocks at every pass, 4 blocks
+# captured again at each) is not planned for; more VRAM held now counts at once
+HELD_CYCLES = 4
 ROOM_KEPT = 320 * ONE_MB  # OPTIMISTIC: what a plan leaves free once passes ran (the allocator's headroom and a margin): more blocks come into what a pass left beyond
 ROOM_STAY = 64 * ONE_MB  # OPTIMISTIC: after a pass without a shortage that left this much VRAM free, the blocks in VRAM stay, whatever its measures say (small
 # variations of the VRAM held beside the model): they just ran so
@@ -135,8 +141,9 @@ def workload(args, kwargs):
 
 class _Plan:
     """The blocks of a model and what it keeps in VRAM."""
-    def __init__(self, model_id, model_class, towers, base, others=(), ahead=False):
+    def __init__(self, model_id, model_class, towers, base, others=(), ahead=False, priority=()):
         self.model_id, self.towers, self.base, self.others = model_id, towers, base, list(others)
+        self.priority = tuple(name for name in priority if name in dict(towers))
         self.ahead = ahead  # planned from its first pass on (OPTIMISTIC)
         self.sizes = {name: size for _, floors in towers for name, size in floors}
         self.largest = max(self.sizes.values())  # the slots of the streamed blocks are sized for the towers (larger blocks get buffers of their own)
@@ -146,6 +153,9 @@ class _Plan:
         self.follow_settings()
         self.first = towers[0][1][0][0]  # entering the first block of the first tower starts a cycle
         self.final = towers[-1][1][-1][0]  # once the last block of the last tower ran, the pass is over (done) until the next cycle starts
+        if self.priority:
+            primary = dict(towers)[self.priority[0]]
+            self.first, self.final = primary[0][0], primary[-1][0]
         self.done = False
         self.floor = 0  # number of ranked blocks preloaded for an unknown workload (the model's budget)
         self.pending = set()  # blocks of the plan that become preloaded when they have been transferred
@@ -183,6 +193,7 @@ class _Plan:
         self.work_start = self.given_start = self.freed_start = self.state_start = 0
         self.loras, self.lora_key = {}, None  # VRAM of the LoRA copies of each block, beside its weights
         self.settling = 0  # passes left in which the plan may grow by any number of blocks: those that follow an optimistic one, without CUDA graphs
+        self.held_seen = collections.deque(maxlen=HELD_CYCLES)  # VRAM held beside the model at the start of its last cycles (with CUDA graphs)
         self.stages = False  # its blocks run in stages of several (runtime.resident_runs)
         self.start = frozenset()  # the blocks an optimistic cycle planned to keep as it started
         self.expected = None  # from its load to its first cycle: the blocks that cycle is expected to keep in VRAM
@@ -204,7 +215,11 @@ class _Plan:
         if sum(self.sizes[name] for name in large) > LARGE_SHARE * sum(sizes):
             large = set()
         ranking = ranked_blocks([floors for _, floors in self.towers], slow)
-        return [name for name, _ in self.others] + [name for name in ranking if name in large] + [name for name in ranking if name not in large]
+        ranking = [name for name in ranking if name in large] + [name for name in ranking if name not in large]
+        if self.priority:
+            rank = {name: index for index, tower in enumerate(self.priority) for name, _ in dict(self.towers).get(tower, ())}
+            ranking.sort(key=lambda name: rank.get(name, len(self.priority)))
+        return [name for name, _ in self.others] + ranking
 
 
 class AutoPreload:
@@ -265,7 +280,7 @@ class AutoPreload:
         model = m.models[model_id]
         token_passes = not LM_AHEAD and (hasattr(model, "_mm_cpu_compute_reserve") or getattr(model, "_mm_pinned_pool", None) is True)
         ahead = OPTIMISTIC and not m.in_place and not token_passes  # (a shared-memory GPU uses the allocator's counter for its models' working memory)
-        plan = _Plan(model_id, type(m.models[model_id]).__name__, towers, m.blocks_of_modules_sizes.get(model_id, 0), others, ahead)
+        plan = _Plan(model_id, type(model).__name__, towers, m.blocks_of_modules_sizes.get(model_id, 0), others, ahead, getattr(model, "_preload_towers", ()))
         plan.workload_of = getattr(m.models[model_id], "_auto_preload_workload", None) or workload
         plan.cap = getattr(m.models[model_id], "_auto_preload_max", None)
         plan.margin = getattr(m.models[model_id], "_auto_preload_margin", MARGIN)
@@ -328,7 +343,9 @@ class AutoPreload:
             return
         plan.lora_key, plan.loras = key, {}
         for name in plan.sizes if key is not None else ():
-            modules = {id(parent): data[parent] for parent, *_ in m.blocks_of_modules[plan.model_id + "/" + name] if parent in data}
+            modules = {parent: data[parent] for parent, *_ in m.blocks_of_modules[plan.model_id + "/" + name] if parent in data}
+            if m.lora_parents:
+                m._include_parent_loras(modules, data)
             plan.loras[name] = sum(t.numel() * t.element_size() for module in modules.values() for adapter in adapters if module.get(adapter) is not None
                                    for t in list(module[adapter])[:4] if torch.is_tensor(t))
 
@@ -663,11 +680,15 @@ class AutoPreload:
         work = plan.workload_of(args, kwargs)
         if plan.ahead:
             self._lora_sizes(plan)
-        plan.held = self._held(plan)
-        peak = self._planned((*plan.structure, work), plan.held)
+        held = plan.held = self._held(plan)  # (what the measures of this cycle leave out)
+        if model_id in self.manager.cuda_graphs:
+            plan.held_seen.append(held)
+            held = max(plan.held_seen)
+        peak = self._planned((*plan.structure, work), held)
+        held_bytes = held if HELD_APART else 0  # (in peak: reported apart from the activations)
         estimated = peak is None
         if estimated:
-            peak = self._estimated(plan, work, plan.held)
+            peak = self._estimated(plan, work, held)
         once, plan.passed = not plan.passed and self._once(model_id), True
         guessed = plan.optimistic
         plan.optimistic = peak is None and plan.ahead and not once and plan.floor < len(plan.sizes)
@@ -678,7 +699,7 @@ class AutoPreload:
             if stats["reserved"] - stats["allocated"] > GROW_MIN:
                 torch.cuda.empty_cache()  # what the work before it left cached would count as taken (_fit_seen)
             plan.guess = self._first_guess(plan, work)
-            peak = plan.held + plan.guess
+            peak = held + plan.guess
         state_room = plan.state_room
         plan.forgiving = plan.optimistic or guessed and previous == work
         wanted = plan.ranking[:plan.floor] if peak is None or once else self._fit(plan, peak + (0 if plan.optimistic else self._graph_room(plan)), work)
@@ -730,17 +751,11 @@ class AutoPreload:
         if self.verbose >= 1 and not plan.optimistic and (dropped or plan.pending) and (dropped or report != plan.reported):
             plan.reported = report
             penalty = self.measures.get((*plan.structure, work, "penalty"), (0,))[0]
-            activations = 0 if peak is None else peak - penalty
+            activations = 0 if peak is None else peak - penalty - held_bytes
             measured = "the budget's preload until measured" if peak is None else f"{activations / ONE_MB:0.0f} MB of activations measured" + \
+                       (f", {held_bytes / ONE_MB:0.0f} MB held by other models" if held_bytes else "") + \
                        (f", {penalty / ONE_MB:0.0f} MB more left free after VRAM shortages" if penalty else "")
             tqdm.write(f"Automatic VRAM preload of '{model_id}': {len(current) + len(plan.pending)} of its {len(plan.sizes)} blocks to keep in VRAM ({measured})")
-            if os.environ.get("WANGP_AVATAR_TRACE"):  # TEMP-TRACE: what the plan counted as held, by owner
-              try:
-                m = self.manager
-                others = {other: sum(self.plans[other].sizes.get(name, 0) for name in m.preloaded_blocks_per_model.get(other, ()) if m.block_in_vram(other, name)) >> 20 for other in self.plans if other != model_id}
-                tqdm.write(f"[TEMP plan {model_id}] work {work} held {plan.held >> 20} MiB (peak {(self.measures.get((*plan.structure, work)) or 0) >> 20}, penalty {penalty >> 20}) | other blocks in VRAM {others} | state {m.state_bytes(model_id) >> 20} MiB, allocated {torch.cuda.memory_allocated() >> 20} MiB")
-              except Exception as error:
-                tqdm.write(f"[TEMP plan {model_id}] trace failed: {error!r}")
         if len(current) + len(plan.pending) == len(plan.sizes):
             self._free_slots(plan)
         plan.expected = None
@@ -879,7 +894,9 @@ class AutoPreload:
             stay = self._shrink(plan, need - freed) if first_pass else ()
             plan.pending = {name for name in stay if name not in preloaded}
             read = () if parked else cuda_graphs.recorded_blocks(m.models[model_id], [name for name in plan.ranking if name in preloaded])
-            victims = [name for name in reversed(plan.ranking) if name in preloaded and name not in read and (parked or name != plan.last and model_id + "/" + name not in m.prefetch_futures)]
+            copying = getattr(m, "restore_loading", None)
+            victims = [name for name in reversed(plan.ranking) if name in preloaded and name not in read and model_id + "/" + name != copying
+                       and (parked or name != plan.last and model_id + "/" + name not in m.prefetch_futures)]
             victims.sort(key=lambda name: name in stay)  # (stable: those not to keep first)
             if not victims:
                 continue
