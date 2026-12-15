@@ -157,6 +157,7 @@ class DLSSGTemporalUpsampler(api.SimpleScaleSuffixMixin):
             method_descriptions[variant.method] = self._method_description(variant)
         return {
             "name": "DLSS Frame Generation",
+            "realtime": True,
             "config_key": "dlssg",
             "pos": 10_000,
             "method_pos": method_pos,
