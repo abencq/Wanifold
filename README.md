@@ -7,7 +7,7 @@
 # Wanifold — unofficial fork of WanGP
 
 [![fork of WanGP](https://img.shields.io/badge/fork_of-WanGP-blue)](https://github.com/deepbeepmeep/WanGP)
-![synced with upstream](https://img.shields.io/badge/synced_with_upstream-5c3d1d9e-orange)
+![synced with upstream](https://img.shields.io/badge/synced_with_upstream-9dd430f6-orange)
 ![upstream PRs open](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fapi.github.com%2Fsearch%2Fissues%3Fq%3Drepo%3Adeepbeepmeep%2FWanGP%2Bis%3Apr%2Bauthor%3Aabencq%2Bis%3Aopen&query=%24.total_count&label=upstream%20PRs%20open&color=blue)
 ![upstream PRs merged](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fapi.github.com%2Fsearch%2Fissues%3Fq%3Drepo%3Adeepbeepmeep%2FWanGP%2Bis%3Apr%2Bauthor%3Aabencq%2Bis%3Amerged&query=%24.total_count&label=upstream%20PRs%20merged&color=blue)
 
@@ -27,16 +27,16 @@ here builds natively for Linux instead of running the Windows binaries under Win
 build it offers is a Linux source build — those pull requests are Linux-specific by what they are, not by
 oversight.
 
-The `main` branch here is an integration branch: current upstream, plus my own work — **121 files,
-+18 855 lines** (excluding an added `tests/` suite), 167 authored commits, synced with upstream
-[`5c3d1d9e`](https://github.com/deepbeepmeep/WanGP/commit/5c3d1d9eff572128397cd26bcc5d6adaca38549a)
-(WanGP v20.41). Everything general enough is submitted upstream, which means the 3 features below
+The `main` branch here is an integration branch: current upstream, plus my own work — **123 files,
++18 618 lines** (excluding an added `tests/` suite), 173 authored commits, synced with upstream
+[`9dd430f6`](https://github.com/deepbeepmeep/WanGP/commit/9dd430f6196ea11a05938323273555d2e48d5d2a)
+(WanGP v21.10). Everything general enough is submitted upstream, which means the 3 features below
 are **not in an official WanGP release today**.
 
 ## Latent saving, decoding and branching
 
 > **Status.** This feature is **being reworked**: refactored, improved and fixed. It is **not
-> verified against current upstream** (`5c3d1d9e`), so treat it as this fork's development branch
+> verified against current upstream** (`9dd430f6`), so treat it as this fork's development branch
 > rather than a released feature; where it stands upstream is given at the end of this section.
 
 **What it is.** Keep the latents a generation produced, saved as a companion latent file along the
@@ -213,5 +213,5 @@ puts them, so switching either way keeps them.
 > their dates in **[docs/FORK.md](docs/FORK.md)**, and keeps the upstream licence, the in-tree notices and the
 > [third-party licence texts](docs/third_party_licenses/).
 
-<!-- front page: regenerated 2026-12-05 · 121 files +18855 lines · 167 authored commits · 13 open, 0 merged upstream -->
+<!-- front page: regenerated 2026-12-14 · 123 files +18618 lines · 173 authored commits · 13 open, 0 merged upstream -->
 <!-- END GENERATED -->
