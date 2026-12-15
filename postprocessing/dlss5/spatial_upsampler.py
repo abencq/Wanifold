@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from postprocessing import spatial_upsamplers as api
-from .runtime import DEPTH_RESOLUTION_DIVISORS, MOTION_VECTOR_METHODS, NR_MODES, USE_DEPTH_GUIDE, NeuralRenderStream, configure_depth_estimator, neural_render, release_flow_model, unavailable_reason
+from .runtime import DEPTH_RESOLUTION_DIVISORS, MOTION_VECTOR_METHODS, NR_MODES, USE_DEPTH_GUIDE, NeuralRenderStream, configure_depth_estimator, neural_render, release_flow_model, unavailable_reason, validate_nr_dimensions
 
 
 class DLSS5SpatialUpsampler(api.SimpleScaleSuffixMixin):
@@ -102,6 +102,13 @@ class DLSS5SpatialUpsampler(api.SimpleScaleSuffixMixin):
         reason = unavailable_reason(temporal=False)
         return f"DLSS 5 Neural Rendering is unavailable: {reason}. See docs/DLSS5.md." if reason else ""
 
+    def validate_request(self, value, context):
+        size = context.input_size()
+        if size is None:
+            return ""
+        _, scale = self.split_value(value)
+        return validate_nr_dimensions(*size, scale)
+
     def upscale(self, sample, spatial_upsampling, *, still_image=False, intensity=1.0, abort_callback=None, progress_callback=None, **kwargs):
         error = self.validate_upsampling(spatial_upsampling, int(still_image))
         if error:
@@ -113,7 +120,7 @@ class DLSS5SpatialUpsampler(api.SimpleScaleSuffixMixin):
     def open_stream(self, spatial_upsampling, width, height, fps, parameter_values=None):
         """A stream of frames a model renders through DLSS 5 itself, a chunk at a time (postprocessing.model_upsampling)."""
         scale = self.split_value(spatial_upsampling)[1]
-        error = self.validate_upsampling(spatial_upsampling, 0)
+        error = self.validate_upsampling(spatial_upsampling, 0) or validate_nr_dimensions(width, height, scale)
         if error:
             raise RuntimeError(error)
         config = self.config()
